@@ -378,8 +378,8 @@ func (f *fakeFly) Run(_ context.Context, root string, d fly.Deploy, token string
 		f.failures[d.App]--
 		return "", fmt.Errorf("fly deploy of %s failed: exit status 1: Error: the image is still being copied into the app's repository; deploy again in a minute", d.App)
 	}
-	if !strings.HasPrefix(d.Image, "ghcr.io/holos-run/") || !strings.Contains(d.Image, "@sha256:") {
-		return "", fmt.Errorf("unpinned image %q", d.Image)
+	if !strings.HasPrefix(d.Image, "machines-api.test/"+d.App+":sha-") {
+		return "", fmt.Errorf("image %q is not from the app's own repository", d.Image)
 	}
 	if f.images == nil {
 		f.images = map[string]string{}
@@ -405,4 +405,24 @@ func (f *fakeFly) count(app string) int {
 		}
 	}
 	return n
+}
+
+// fakeMirror copies an image into the app's repository on a fake front.
+type fakeMirror struct {
+	mu     sync.Mutex
+	copies []string
+}
+
+func (f *fakeMirror) Copy(_ context.Context, app, src, token string, progress func()) (string, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !strings.HasPrefix(src, "ghcr.io/holos-run/") || !strings.Contains(src, "@sha256:") {
+		return "", "", fmt.Errorf("unpinned source %q", src)
+	}
+	if progress != nil {
+		progress()
+	}
+	f.copies = append(f.copies, app)
+	tag := strings.SplitN(strings.SplitN(src, "@", 2)[0], ":", 2)[1]
+	return "machines-api.test/" + app + ":" + tag, "sha256:" + strings.Repeat("1", 64), nil
 }

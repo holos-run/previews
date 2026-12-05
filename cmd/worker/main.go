@@ -93,7 +93,7 @@ func run(log *slog.Logger) error {
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		return err
 	}
-	public := &http.Client{Timeout: 5 * time.Minute}
+	public := &http.Client{Timeout: 5 * time.Minute, Transport: http.DefaultTransport}
 	acts := &layer.Activities{
 		Machines: &machines.Client{BaseURL: machinesURL, Org: org, HTTP: machinesHTTP, Tokens: tokens},
 		Images:   &images.Resolver{Registry: env("PREVIEWS_IMAGE_REGISTRY", "ghcr.io"), Namespace: env("PREVIEWS_IMAGE_NAMESPACE", "holos-run"), HTTP: public},
@@ -108,6 +108,7 @@ func run(log *slog.Logger) error {
 			Home:         work,
 		},
 		Tokens: tokens,
+		Mirror: &images.Mirror{Front: u.Host, FrontTransport: machinesHTTP.Transport, SourceTransport: public.Transport},
 	}
 
 	c, err := temporalx.Dial(temporalx.Options{

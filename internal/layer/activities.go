@@ -62,6 +62,12 @@ type FlyRunner interface {
 	Run(ctx context.Context, root string, d fly.Deploy, token string, beat func(), interval time.Duration) (string, error)
 }
 
+// ImageMirror copies a fork image into an app's own repository, the only
+// repository machines-api deploys an app's main image from.
+type ImageMirror interface {
+	Copy(ctx context.Context, app, src, token string, progress func()) (string, string, error)
+}
+
 // FreshTokens mints a token for a fly run.
 type FreshTokens interface {
 	Fresh(ctx context.Context) (string, error)
@@ -75,6 +81,9 @@ type Activities struct {
 	Source   SourceFetcher
 	Fly      FlyRunner
 	Tokens   FreshTokens
+	// Mirror, when set, copies each deploy's image into the app's own
+	// repository first, through machines-api's registry front.
+	Mirror ImageMirror
 	// Beat is how often a long activity heartbeats.
 	Beat time.Duration
 	// Now is the clock, time.Now when nil.
@@ -210,8 +219,21 @@ func (a *Activities) Deploy(ctx context.Context, in DeployInput) (DeployResult, 
 	if err != nil {
 		return DeployResult{}, err
 	}
-	activity.GetLogger(ctx).Info("fly deploy", "app", in.Deploy.App, "image", in.Deploy.Image)
-	_, err = a.Fly.Run(ctx, root, in.Deploy, tok, func() { activity.RecordHeartbeat(ctx) }, a.beat())
+	d := in.Deploy
+	if a.Mirror != nil {
+		dst, digest, err := a.Mirror.Copy(ctx, d.App, d.Image, tok, func() { activity.RecordHeartbeat(ctx) })
+		if err != nil {
+			return DeployResult{}, err
+		}
+		activity.GetLogger(ctx).Info("image copied into the app's repository", "app", d.App, "from", d.Image, "to", dst, "digest", digest)
+		d.Image = dst
+		// The copy may take minutes: fly starts with a token of its own.
+		if tok, err = a.Tokens.Fresh(ctx); err != nil {
+			return DeployResult{}, err
+		}
+	}
+	activity.GetLogger(ctx).Info("fly deploy", "app", d.App, "image", d.Image)
+	_, err = a.Fly.Run(ctx, root, d, tok, func() { activity.RecordHeartbeat(ctx) }, a.beat())
 	if err != nil {
 		return DeployResult{}, err
 	}
