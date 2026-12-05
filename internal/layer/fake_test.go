@@ -194,7 +194,9 @@ func (f *fakeMachines) GetSet(_ context.Context, name string) (*machines.Set, er
 	defer f.mu.Unlock()
 	a, ok := f.apps[name]
 	if !ok || a.destroying {
-		return nil, notFound(name)
+		// As machines-api answers the set of an app that is gone: the
+		// refusal of an app the caller did not create.
+		return nil, refusal(http.StatusForbidden, "A person's token reaches only the apps the person created with the Machines service, and app "+name+" is not one of them.")
 	}
 	s := f.set(name, a)
 	if a.notReady > 0 {
