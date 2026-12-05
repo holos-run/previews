@@ -36,7 +36,7 @@ func (s *layerSuite) SetupTest() {
 	s.m = newFakeMachines()
 	s.img = &fakeImages{}
 	s.fly = &fakeFly{m: s.m, failures: map[string]int{}}
-	s.acts = &Activities{Machines: s.m, Images: s.img, Source: fakeSource{}, Fly: s.fly, Tokens: fakeTokens{}, Beat: time.Millisecond}
+	s.acts = &Activities{Machines: s.m, Images: s.img, Source: fakeSource{}, Fly: s.fly, Tokens: fakeTokens{}, Mirror: &fakeMirror{}, Beat: time.Millisecond}
 	Register(s.env, s.acts)
 }
 

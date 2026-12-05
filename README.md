@@ -59,7 +59,11 @@ done.
 3. Find the fork's images for the commit, by digest:
    `onyx-layer-rustfs-nginx`, `onyx-layer-opensearch-nginx` and
    `onyx-backend`, tagged `sha-<commit>` on `ghcr.io/holos-run`.
-4. `fly deploy --image <digest>` each app from the fork's deploy files at the
+4. Copy each image into its app's own repository through machines-api's
+   registry front (`<front>/<app>:sha-<commit>`, linux/amd64, as user `x`
+   with the client's token, as fly pushes an image it built): machines-api
+   deploys an app's main image only from the app's own repository. Then
+   `fly deploy --image <that image>` each app from the fork's deploy files at the
    commit, RustFS, OpenSearch, then the background. A deploy refused while
    machines-api copies an image is retried. A deploy that left the
    background's Machine as it was, as when a build runs again with the same
@@ -78,8 +82,8 @@ done.
 ### Why the worker never builds, migrates or calls Onyx
 
 - **No Docker in a pod.** The worker deploys images the fork's own workflow
-  built, with `--image`; fly puts the image in place of the compose service
-  that builds.
+  built, copied into each app's own repository, with `--image`; fly puts the
+  image in place of the compose service that builds.
 - **No database password.** The background is a member of the layer and
   already holds the layer's credentials; it runs the migrations and
   `setup_onyx` at each start. The worker, on shipyard, could not reach the
