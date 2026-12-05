@@ -1,0 +1,171 @@
+# previews
+
+Temporal workflows that build and retire the **persistence layers** of Onyx
+preview environments on Holos. A layer is one Onyx schema revision's shared
+data: a `persistence-layer` record on marina (CloudNativePG and Valkey) and
+three apps of kind `layer-app` that join it, `<layer>-rustfs`,
+`<layer>-opensearch` and `<layer>-background`. Developers make previews that
+join a layer with fly itself:
+
+```sh
+fly kinds show onyx-preview      # lists the ready layers
+fly launch --kind onyx-preview --root onyx-layer-6fb7
+```
+
+The workflows run in Temporal, not in CI, so they can be reused for stacks
+other than Onyx and depend on no CI system.
+
+## Where it runs
+
+| What | Where |
+| --- | --- |
+| Temporal namespace and task queue | `previews` on shipyard, the claim `previews` (`temporal: true`, `ownerAccess: view`) in holos-run/distro |
+| The worker | A `WorkerDeployment` the platform renders in the claim's namespace, image `ghcr.io/holos-run/previews-worker` pinned by digest |
+| Its identity at machines-api | The creator client `previews-worker` of shipyard's realm: a client-credentials token, audience `machines-api`, 15 minutes |
+| machines-api | `https://machines-api.marina.bank.internal`, under marina's private root |
+
+The worker reads its Temporal token from `/etc/temporal/tls-ca/token` for
+every call, as the platform's guide says (distro `docs/temporal.md`), and
+mints the `previews-worker` token from the client secret mounted at
+`/etc/previews/oidc/client-secret`.
+
+## Build a layer
+
+```sh
+export TEMPORAL_ADDRESS=temporal-grpc.shipyard.bank.internal:443
+export TEMPORAL_NAMESPACE=previews
+export TEMPORAL_TLS_SERVER_CA_CERT_PATH=$HOME/shipyard-root-ca.pem
+export PREVIEWS_TOKEN_COMMAND='kubectl oidc-login get-token --oidc-issuer-url=https://keycloak.shipyard.bank.internal/realms/default --oidc-client-id=temporal --oidc-use-access-token --certificate-authority=$HOME/shipyard-root-ca.pem | jq -r .status.token'
+
+go run ./cmd/previews build-layer --schema 6fb778103ec0 --commit <fork sha> --wait
+```
+
+`--schema` is the alembic revision at the head of the fork's
+`backend/alembic/versions/` at `--commit`, a commit of holos-run/onyx-foss
+whose images the fork's "Holos images" workflow has built (or is building:
+the build waits). The layer is named `onyx-layer-<first four hex digits>`
+unless `--name` says otherwise. Starting the same build again attaches to the
+running one; starting it after a failure goes through the steps already
+done.
+
+`BuildLayer`'s steps, each an activity retried where it failed:
+
+0. Check the commit is on one of the fork's `holos-*` branches, which its
+   ruleset protects and its images workflow builds (GitHub's compare API,
+   anonymously), and refuse it otherwise.
+1. Create the `persistence-layer` record, with the parameter `schema`.
+2. Wait for its CloudNativePG and Valkey; create the three `layer-app`
+   records and wait for them.
+3. Find the fork's images for the commit, by digest:
+   `onyx-layer-rustfs-nginx`, `onyx-layer-opensearch-nginx` and
+   `onyx-backend`, tagged `sha-<commit>` on `ghcr.io/holos-run`.
+4. `fly deploy --image <digest>` each app from the fork's deploy files at the
+   commit, RustFS, OpenSearch, then the background. A deploy refused while
+   machines-api copies an image is retried. A deploy that left the
+   background's Machine as it was, as when a build runs again with the same
+   image, is followed by a restart, so its setup runs and logs again.
+5. Wait for the background's log lines: its setup (`alembic upgrade head`,
+   `setup_onyx`, the bucket), the Anthropic provider with the placeholder
+   key, the holos.run web connector, and the first index. A line matches
+   when its message, after any log header ending in `: `, starts with the
+   expected text, and it was written after the deploy began. A line saying
+   the index failed ends the wait at once; the background is then restarted
+   once, and a second failure fails the build.
+6. Mark the layer ready (`PUT /v1/apps/<layer>/set/ready`), so
+   `fly kinds show onyx-preview` lists it and people may join it.
+7. Start the layer's watch, `watch-<layer>`.
+
+### Why the worker never builds, migrates or calls Onyx
+
+- **No Docker in a pod.** The worker deploys images the fork's own workflow
+  built, with `--image`; fly puts the image in place of the compose service
+  that builds.
+- **No database password.** The background is a member of the layer and
+  already holds the layer's credentials; it runs the migrations and
+  `setup_onyx` at each start. The worker, on shipyard, could not reach the
+  layer's PostgreSQL on marina anyway, and reading the password would give a
+  second cluster's client a grant it does not need.
+- **No Onyx API.** Only a preview runs Onyx's api, behind a person's
+  sign-in. The background's setup sets the provider and the web connector
+  with Onyx's own database functions, from its `[env]`, and its watch logs
+  the first index. The worker reads those lines from machines-api's logs, as
+  the apps' creator.
+
+## Retire a layer
+
+```sh
+go run ./cmd/previews retire-layer onyx-layer-6fb7 --wait
+```
+
+`RetireLayer` refuses a layer that previews still use, naming them, and
+destroys nothing then. Otherwise it closes the layer to joins, reads it again
+(a preview that joined in between stops the retire and reopens the layer),
+destroys the three layer apps and then the record. machines-api refuses the
+record's destroy while it has members, too.
+
+`WatchLayer`, started by the build, reads the layer every 2 minutes and
+retires it once it is not the newest ready layer and has had no preview for
+10 minutes. It polls machines-api, so machines-api needs no address for
+Temporal. A retire of its own that fails part way, after it closed the
+layer, is tried again every round; if a preview is found on the layer then,
+the layer is marked ready again for it. It ends when the layer is gone.
+
+While a layer the client made is not marked ready, machines-api counts it
+as in use and keeps its background running (from v0.37.0), so a build's
+setup and first index are never suspended.
+
+## Differs from the Plan
+
+- **The setup runs in the background, at every boot.** `alembic upgrade
+  head`, `setup_onyx`, the provider and the connector run in the layer's
+  background before its workers start, each idempotent, not once from a
+  one-off container. The build waits for their log lines.
+- **The provider is written with Onyx's own functions**, the ones
+  `PUT /admin/llm/provider` calls, not through the HTTP API, which only a
+  preview serves, behind a person's sign-in.
+- **The worker never reads the layer's database password.** The
+  background, a member that holds the layer's credentials, does the
+  database work.
+- **Retire is triggered by a poll**, every 2 minutes with a 10-minute
+  grace, not by machines-api calling the worker.
+
+## Configuration
+
+The worker's environment, with the defaults:
+
+| Variable | Default |
+| --- | --- |
+| `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_DEPLOYMENT_NAME`, `TEMPORAL_WORKER_BUILD_ID`, `TEMPORAL_TLS_SERVER_CA_CERT_PATH` | set by temporal-worker-controller |
+| `TEMPORAL_TOKEN_FILE` | `/etc/temporal/tls-ca/token` |
+| `PREVIEWS_MACHINES_API` | `https://machines-api.marina.bank.internal` |
+| `PREVIEWS_MACHINES_CA_FILE` | `/etc/previews/marina-ca/ca.crt` |
+| `PREVIEWS_ORG` | `marina` |
+| `PREVIEWS_APP_DOMAIN` | `app.<org>.bank.internal` |
+| `PREVIEWS_TOKEN_URL` | `https://keycloak.shipyard.bank.internal/realms/default/protocol/openid-connect/token` |
+| `PREVIEWS_CLIENT_ID` | `previews-worker` |
+| `PREVIEWS_CLIENT_SECRET_FILE` | `/etc/previews/oidc/client-secret` |
+| `PREVIEWS_REALM_CA_FILE` | the Temporal CA, shipyard's root |
+| `PREVIEWS_FORK` | `holos-run/onyx-foss` |
+| `PREVIEWS_IMAGE_REGISTRY`, `PREVIEWS_IMAGE_NAMESPACE` | `ghcr.io`, `holos-run` |
+| `PREVIEWS_FLY` | `/usr/local/bin/fly` |
+| `PREVIEWS_WORK_DIR` | `/tmp/previews` |
+
+The worker reaches machines-api and the apps' domain on marina, Keycloak and
+Temporal on shipyard, `api.github.com` to check a commit's branch,
+`codeload.github.com` for the fork's deploy files and `ghcr.io` for the
+images' digests.
+
+## Development
+
+```sh
+go vet ./...
+go test -race ./...
+docker build --platform linux/amd64 -t previews-worker:dev .
+```
+
+The workflow tests use Temporal's test suite against an in-memory
+machines-api (`internal/layer/fake_test.go`).
+
+## License
+
+Apache-2.0.

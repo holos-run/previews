@@ -1,0 +1,25 @@
+---
+# Checks that each commit in a pull request has a Developer Certificate of
+# Origin sign-off. The check is shared by holos-run repositories.
+#
+# A ruleset on main requires the check by the name "dco / dco" (<caller
+# job> / <called job>), so do not rename the job or give it a "name". Do not
+# add path or branch filters, or a job-level "if": a required check that does
+# not report blocks the pull request, and a skipped job reports success.
+# "edited" runs the check again when the base branch changes, which changes
+# the commits in the pull request.
+#
+# This repository is public, so the shared workflow runs on ubuntu-latest
+# whatever the caller says, and a pull request from a fork never reaches the
+# garage runners. It sets no permissions of its own from v1.1.0 on, so its job
+# runs with exactly the read-only grant below.
+name: DCO
+"on":
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+permissions: {}
+jobs:
+  dco:
+    permissions:
+      contents: read
+    uses: holos-run/.github/.github/workflows/dco.yml@8cce6eff0834912a2ad4609c213fd16ee43aac25 # v1.1.0

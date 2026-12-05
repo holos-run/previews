@@ -1,0 +1,153 @@
+// Command previews starts the layer workflows by hand (interview Q19):
+//
+//	previews build-layer --schema <revision> --commit <sha> [--name <layer>] [--wait]
+//	previews retire-layer <layer> [--wait]
+//
+// It dials Temporal as the person running it, with a token from a command,
+// such as the docs' tok function (holos-run/distro docs/temporal.md):
+//
+//	export TEMPORAL_ADDRESS=temporal-grpc.shipyard.bank.internal:443
+//	export TEMPORAL_NAMESPACE=previews
+//	export TEMPORAL_TLS_SERVER_CA_CERT_PATH=$HOME/shipyard-root-ca.pem
+//	export PREVIEWS_TOKEN_COMMAND='kubectl oidc-login get-token ... | jq -r .status.token'
+//
+// The caller needs write on the namespace previews: an owner or editor of
+// the claim. It prints the workflow's ID and run, and with --wait its
+// result.
+package main
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/sdk/client"
+
+	"github.com/holos-run/previews/internal/layer"
+	"github.com/holos-run/previews/internal/temporalx"
+)
+
+const usage = `usage:
+  previews build-layer --schema <revision> --commit <sha> [--name <layer>] [--wait]
+  previews retire-layer <layer> [--wait]
+`
+
+func main() {
+	if err := run(context.Background(), os.Args[1:], os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "previews:", err)
+		os.Exit(1)
+	}
+}
+
+// starter is the part of the Temporal client the commands use.
+type starter interface {
+	ExecuteWorkflow(ctx context.Context, opts client.StartWorkflowOptions, workflow any, args ...any) (client.WorkflowRun, error)
+}
+
+var dial = func() (starter, func(), error) {
+	c, err := temporalx.Dial(temporalx.Options{
+		Address:   cmp.Or(os.Getenv("TEMPORAL_ADDRESS"), "temporal-grpc.shipyard.bank.internal:443"),
+		Namespace: cmp.Or(os.Getenv("TEMPORAL_NAMESPACE"), "previews"),
+		CAFile:    os.Getenv("TEMPORAL_TLS_SERVER_CA_CERT_PATH"),
+		Token:     tokenCommand(os.Getenv("PREVIEWS_TOKEN_COMMAND")),
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return c, c.Close, nil
+}
+
+// tokenCommand runs cmd through sh for every call and returns its output,
+// or no credentials when cmd is empty.
+func tokenCommand(cmd string) func(context.Context) (string, error) {
+	if cmd == "" {
+		return nil
+	}
+	return func(ctx context.Context) (string, error) {
+		out, err := exec.CommandContext(ctx, "sh", "-c", cmd).Output()
+		if err != nil {
+			return "", fmt.Errorf("PREVIEWS_TOKEN_COMMAND: %w", err)
+		}
+		return strings.TrimSpace(string(out)), nil
+	}
+}
+
+func run(ctx context.Context, args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	switch args[0] {
+	case "build-layer":
+		fs := flag.NewFlagSet("build-layer", flag.ContinueOnError)
+		var in layer.BuildInput
+		fs.StringVar(&in.Schema, "schema", "", "the alembic revision the layer holds, 12 hex digits")
+		fs.StringVar(&in.Commit, "commit", "", "the fork's full commit SHA to deploy")
+		fs.StringVar(&in.Name, "name", "", "the layer's name (default onyx-layer-<first 4 of the revision>)")
+		wait := fs.Bool("wait", false, "wait for the build and print its result")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if err := in.Validate(); err != nil {
+			return err
+		}
+		return start(ctx, out, layer.BuildWorkflowID(in.Layer()), layer.BuildLayerName, in, *wait, &layer.BuildResult{})
+	case "retire-layer":
+		fs := flag.NewFlagSet("retire-layer", flag.ContinueOnError)
+		wait := fs.Bool("wait", false, "wait for the retire and print its result")
+		// The layer may come before or after the flags.
+		rest := args[1:]
+		var name string
+		if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+			name, rest = rest[0], rest[1:]
+		}
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if name == "" && fs.NArg() == 1 {
+			name = fs.Arg(0)
+		}
+		if name == "" {
+			return errors.New(usage)
+		}
+		return start(ctx, out, layer.RetireWorkflowID(name), layer.RetireLayerName, layer.RetireInput{Layer: name}, *wait, &layer.RetireResult{})
+	default:
+		return errors.New(usage)
+	}
+}
+
+func start(ctx context.Context, out io.Writer, id, wf string, in any, wait bool, result any) error {
+	c, closeFn, err := dial()
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID:        id,
+		TaskQueue: layer.TaskQueue,
+		// A second start of a running build or retire attaches to it; a
+		// finished one may run again.
+		WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
+		WorkflowIDReusePolicy:    enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+	}, wf, in)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "%s %s run %s\n", wf, run.GetID(), run.GetRunID())
+	if !wait {
+		return nil
+	}
+	if err := run.Get(ctx, result); err != nil {
+		return err
+	}
+	b, _ := json.MarshalIndent(result, "", "  ")
+	fmt.Fprintln(out, string(b))
+	return nil
+}

@@ -1,0 +1,448 @@
+package layer
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/workflow"
+
+	"github.com/holos-run/previews/internal/fly"
+	"github.com/holos-run/previews/internal/machines"
+)
+
+// The registered type names, which the starter CLI uses.
+const (
+	BuildLayerName  = "BuildLayer"
+	RetireLayerName = "RetireLayer"
+	WatchLayerName  = "WatchLayer"
+)
+
+// a is the activities' receiver for ExecuteActivity: the worker registers
+// the real struct, and method values on a nil pointer name them.
+var a *Activities
+
+// Timeouts of the build's steps, long enough for the live proof's times
+// with room: a record ready in under a minute, the OpenSearch image copied
+// in 100 s and deployed in 266 s, the background's setup two minutes after
+// its deploy.
+var (
+	recordWait = 20 * time.Minute
+	imageWait  = 2 * time.Hour
+	deployWait = 90 * time.Minute
+	setupWait  = 30 * time.Minute
+	indexWait  = 60 * time.Minute
+)
+
+func quick(ctx workflow.Context) workflow.Context {
+	return workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 2 * time.Minute,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:        5 * time.Second,
+			BackoffCoefficient:     2,
+			MaximumInterval:        time.Minute,
+			MaximumAttempts:        20,
+			NonRetryableErrorTypes: []string{ErrRefused, ErrNotALayer, ErrNotOnBranch},
+		},
+	})
+}
+
+// polling retries a check every interval until within.
+func polling(ctx workflow.Context, interval, within time.Duration) workflow.Context {
+	return workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout:    2 * time.Minute,
+		ScheduleToCloseTimeout: within,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:        interval,
+			BackoffCoefficient:     1.5,
+			MaximumInterval:        3 * interval,
+			NonRetryableErrorTypes: []string{ErrRefused, ErrNotALayer},
+		},
+	})
+}
+
+func deploying(ctx workflow.Context) workflow.Context {
+	return workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout:    20 * time.Minute,
+		ScheduleToCloseTimeout: deployWait,
+		HeartbeatTimeout:       2 * time.Minute,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    30 * time.Second,
+			BackoffCoefficient: 2,
+			MaximumInterval:    2 * time.Minute,
+			MaximumAttempts:    10,
+		},
+	})
+}
+
+func waitingLog(ctx workflow.Context, within time.Duration) workflow.Context {
+	return workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout:    within,
+		ScheduleToCloseTimeout: within,
+		HeartbeatTimeout:       2 * time.Minute,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    10 * time.Second,
+			BackoffCoefficient: 2,
+			MaximumInterval:    time.Minute,
+		},
+	})
+}
+
+// BuildResult is what BuildLayer returns.
+type BuildResult struct {
+	Layer string `json:"layer"`
+	// Branch is the fork's protected branch the commit is on.
+	Branch string `json:"branch"`
+	// Images are the fork images the layer's apps run, by image name.
+	Images map[string]string `json:"images"`
+	// Lines are the background's lines the build waited for.
+	Lines []string `json:"lines"`
+}
+
+// BuildLayer builds a persistence layer for a schema revision, started by
+// hand (interview Q19). Each step is an activity that is retried where it
+// failed, and each is idempotent, so the workflow started again for the
+// same layer goes through the steps that are done.
+//
+//  1. Create the persistence-layer record, named after the revision.
+//  2. Wait for its CloudNativePG and Valkey; create the three layer apps'
+//     records and wait for them.
+//  3. Find the fork's images for the commit, waiting while they build.
+//  4. fly deploy the three apps from the fork at the commit: RustFS,
+//     OpenSearch, then the background.
+//  5. Wait for the background's lines: its setup (alembic upgrade head,
+//     setup_onyx and the bucket), the Anthropic provider with the
+//     placeholder key, the holos.run web connector, then the first index.
+//  6. Mark the layer ready, so fly kinds show onyx-preview lists it.
+//  7. Start the layer's watch, which retires it once a newer layer is
+//     ready and its last preview is gone.
+func BuildLayer(ctx workflow.Context, in BuildInput) (BuildResult, error) {
+	if err := in.Validate(); err != nil {
+		return BuildResult{}, temporal.NewNonRetryableApplicationError(err.Error(), "InvalidInput", nil)
+	}
+	log := workflow.GetLogger(ctx)
+	layer := in.Layer()
+	out := BuildResult{Layer: layer}
+
+	// The commit must be on a protected holos-* branch of the fork, whose
+	// images its workflow builds; checked before anything is made.
+	var branch string
+	if err := workflow.ExecuteActivity(quick(ctx), a.VerifyCommit, in.Commit).Get(ctx, &branch); err != nil {
+		return out, fmt.Errorf("check commit %s: %w", in.Commit, err)
+	}
+	out.Branch = branch
+
+	// 1.
+	if err := workflow.ExecuteActivity(quick(ctx), a.CreateApp, machines.CreateApp{
+		Name: layer, Kind: KindLayer, Params: map[string]string{"schema": in.Schema},
+	}).Get(ctx, nil); err != nil {
+		return out, fmt.Errorf("create the layer %s: %w", layer, err)
+	}
+	// 2.
+	if err := workflow.ExecuteActivity(polling(ctx, 10*time.Second, recordWait), a.CheckRecordReady, layer).Get(ctx, nil); err != nil {
+		return out, fmt.Errorf("wait for the layer %s's database and Valkey: %w", layer, err)
+	}
+	for _, la := range LayerApps {
+		app := AppName(layer, la.Suffix)
+		if err := workflow.ExecuteActivity(quick(ctx), a.CreateApp, machines.CreateApp{
+			Name: app, Kind: KindLayerApp, Root: layer,
+		}).Get(ctx, nil); err != nil {
+			return out, fmt.Errorf("create the layer app %s: %w", app, err)
+		}
+	}
+	for _, la := range LayerApps {
+		app := AppName(layer, la.Suffix)
+		if err := workflow.ExecuteActivity(polling(ctx, 10*time.Second, recordWait), a.CheckRecordReady, app).Get(ctx, nil); err != nil {
+			return out, fmt.Errorf("wait for the layer app %s: %w", app, err)
+		}
+	}
+	// 3.
+	if err := workflow.ExecuteActivity(polling(ctx, time.Minute, imageWait), a.ResolveImages, in.Commit).Get(ctx, &out.Images); err != nil {
+		return out, fmt.Errorf("find the fork's images for %s: %w", in.Commit, err)
+	}
+	// 4.
+	var since time.Time
+	for _, la := range LayerApps {
+		d := fly.Deploy{App: AppName(layer, la.Suffix), Dir: la.Dir, Config: la.Config, Image: out.Images[la.Image]}
+		var res DeployResult
+		if err := workflow.ExecuteActivity(deploying(ctx), a.Deploy, DeployInput{Commit: in.Commit, Deploy: d}).Get(ctx, &res); err != nil {
+			return out, fmt.Errorf("deploy %s: %w", d.App, err)
+		}
+		log.Info("deployed", "app", d.App, "unchanged", res.Unchanged)
+		if la.Suffix == Background {
+			// Clocks of two clusters: allow for a little skew.
+			since = res.StartedAt.Add(-time.Minute)
+			if res.Unchanged {
+				// The deploy left the Machine as it was, as when a build
+				// runs again with the same image: nothing booted, so
+				// restart it for its setup to run and log again.
+				since = workflow.Now(ctx).Add(-time.Minute)
+				if err := workflow.ExecuteActivity(quick(ctx), a.RestartApp, d.App).Get(ctx, nil); err != nil {
+					return out, fmt.Errorf("restart %s: %w", d.App, err)
+				}
+			}
+		}
+	}
+	// 5.
+	bg := AppName(layer, Background)
+	for _, w := range []struct {
+		prefix string
+		within time.Duration
+	}{
+		{LineSetupDone, setupWait},
+		{LineProviderSet, setupWait},
+		{LineConnector, setupWait},
+	} {
+		var line string
+		if err := workflow.ExecuteActivity(waitingLog(ctx, w.within), a.WaitLog, WaitLogInput{App: bg, Prefix: w.prefix, Since: since}).Get(ctx, &line); err != nil {
+			return out, fmt.Errorf("wait for %s to log %q: %w", bg, w.prefix, err)
+		}
+		out.Lines = append(out.Lines, line)
+	}
+	line, err := waitIndexed(ctx, bg, since)
+	if err != nil {
+		return out, err
+	}
+	out.Lines = append(out.Lines, line)
+	// 6.
+	if err := workflow.ExecuteActivity(quick(ctx), a.SetReady, SetReadyInput{Layer: layer, Ready: true}).Get(ctx, nil); err != nil {
+		return out, fmt.Errorf("mark the layer %s ready: %w", layer, err)
+	}
+	log.Info("layer ready", "layer", layer)
+	// 7.
+	if err := startWatch(ctx, layer); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+// waitIndexed waits for the first index of the docs. The index watch in
+// the background logs its line once a boot, or a line saying the index
+// failed. On that failure, or if machines-api lost the line, as on a
+// restart of machines-api, the background is restarted once, to index and
+// log again; a second failure fails the build.
+func waitIndexed(ctx workflow.Context, bg string, since time.Time) (string, error) {
+	var line string
+	in := WaitLogInput{App: bg, Prefix: LineIndexed, Fail: LineIndexFailed, Since: since}
+	err := workflow.ExecuteActivity(waitingLog(ctx, indexWait), a.WaitLog, in).Get(ctx, &line)
+	if err == nil {
+		return line, nil
+	}
+	var te *temporal.TimeoutError
+	var ae *temporal.ApplicationError
+	if !errors.As(err, &te) && !(errors.As(err, &ae) && ae.Type() == ErrSetupFailed) {
+		return "", fmt.Errorf("wait for %s's first index: %w", bg, err)
+	}
+	workflow.GetLogger(ctx).Warn("no index; restarting the background once", "app", bg, "error", err)
+	in.Since = workflow.Now(ctx).Add(-time.Minute)
+	if ae != nil && ae.HasDetails() {
+		// Read on after the failure, which is newer than Since may be.
+		_ = ae.Details(&in.After)
+	}
+	if err := workflow.ExecuteActivity(quick(ctx), a.RestartApp, bg).Get(ctx, nil); err != nil {
+		return "", fmt.Errorf("restart %s: %w", bg, err)
+	}
+	if err := workflow.ExecuteActivity(waitingLog(ctx, indexWait), a.WaitLog, in).Get(ctx, &line); err != nil {
+		return "", fmt.Errorf("wait for %s's first index: %w", bg, err)
+	}
+	return line, nil
+}
+
+// startWatch starts the layer's watch as a child the build leaves running.
+// A watch already running for the layer, from an earlier build, is kept.
+func startWatch(ctx workflow.Context, layer string) error {
+	cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+		WorkflowID:        WatchWorkflowID(layer),
+		ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_ABANDON,
+	})
+	f := workflow.ExecuteChildWorkflow(cctx, WatchLayer, WatchInput{Layer: layer})
+	var started workflow.Execution
+	err := f.GetChildWorkflowExecution().Get(ctx, &started)
+	var already *temporal.ChildWorkflowExecutionAlreadyStartedError
+	if errors.As(err, &already) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("start the watch of %s: %w", layer, err)
+	}
+	return nil
+}
+
+// RetireInput starts RetireLayer.
+type RetireInput struct {
+	Layer string `json:"layer"`
+}
+
+// RetireResult is what RetireLayer destroyed.
+type RetireResult struct {
+	Destroyed []string `json:"destroyed"`
+}
+
+// RetireLayer takes a layer down, started by hand or by the layer's watch.
+// It refuses, with ErrHasMembers, a layer that previews still use, and
+// destroys nothing then: machines-api would refuse the layer's own destroy
+// too (sets-of-related-claims), but the layer's apps, which previews
+// reach, would be gone. Otherwise it closes the layer to joins, looks
+// again, destroys the three layer apps, then the record.
+func RetireLayer(ctx workflow.Context, in RetireInput) (RetireResult, error) {
+	var out RetireResult
+	layer := in.Layer
+	var ls LayerSet
+	if err := workflow.ExecuteActivity(quick(ctx), a.GetLayer, layer).Get(ctx, &ls); err != nil {
+		return out, err
+	}
+	if !ls.Exists {
+		return out, nil
+	}
+	if len(ls.Members) > 0 {
+		return out, errHasMembers(layer, ls.Members)
+	}
+	wasReady := ls.Ready
+	// Closed to joins, then read again: a preview created before the
+	// close is a member now, and one after it is refused.
+	if err := workflow.ExecuteActivity(quick(ctx), a.SetReady, SetReadyInput{Layer: layer, Ready: false}).Get(ctx, nil); err != nil {
+		return out, fmt.Errorf("close %s to joins: %w", layer, err)
+	}
+	if err := workflow.ExecuteActivity(quick(ctx), a.GetLayer, layer).Get(ctx, &ls); err != nil {
+		return out, err
+	}
+	if len(ls.Members) > 0 {
+		if wasReady {
+			// Open it again for its previews.
+			_ = workflow.ExecuteActivity(quick(ctx), a.SetReady, SetReadyInput{Layer: layer, Ready: true}).Get(ctx, nil)
+		}
+		return out, errHasMembers(layer, ls.Members)
+	}
+	destroy := func(app string, attempts int32) error {
+		dctx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+			StartToCloseTimeout: 2 * time.Minute,
+			RetryPolicy: &temporal.RetryPolicy{
+				InitialInterval: 10 * time.Second, BackoffCoefficient: 2, MaximumInterval: time.Minute, MaximumAttempts: attempts,
+			},
+		})
+		if err := workflow.ExecuteActivity(dctx, a.DestroyApp, app).Get(ctx, nil); err != nil {
+			return fmt.Errorf("destroy %s: %w", app, err)
+		}
+		if err := workflow.ExecuteActivity(polling(ctx, 10*time.Second, 15*time.Minute), a.CheckGone, app).Get(ctx, nil); err != nil {
+			return fmt.Errorf("wait for %s to go: %w", app, err)
+		}
+		out.Destroyed = append(out.Destroyed, app)
+		return nil
+	}
+	for _, app := range ls.LayerApps {
+		if err := destroy(app, 10); err != nil {
+			return out, err
+		}
+	}
+	if err := destroy(layer, 10); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+// WatchInput starts or continues WatchLayer.
+type WatchInput struct {
+	Layer string `json:"layer"`
+	// Poll is how often the watch reads the layer, 2 minutes by default.
+	Poll time.Duration `json:"poll,omitempty"`
+	// Grace is how long the layer must be unused, and not the newest,
+	// before it is retired: 10 minutes by default, so a developer who
+	// destroys a preview to make it again does not lose the layer.
+	Grace time.Duration `json:"grace,omitempty"`
+	// EmptySince and RetirePending carry the watch's state across
+	// continue-as-new.
+	EmptySince *time.Time `json:"empty_since,omitempty"`
+	// RetirePending is a retire of the watch's that failed after it may
+	// have closed the layer to joins: the layer is no longer marked ready,
+	// and is partly taken down, so the watch retries it each round rather
+	// than wait for a ready, unused layer again.
+	RetirePending bool `json:"retire_pending,omitempty"`
+}
+
+// watchRounds is how many reads a run of the watch makes before it
+// continues as new, which keeps its history short.
+const watchRounds = 500
+
+// WatchLayer retires the layer once it is not the newest ready layer and
+// its last preview has been gone for Grace (the Plan's trigger, "when the
+// last member of a layer that is not the newest is destroyed"). It polls
+// machines-api's set of the layer rather than having machines-api call it,
+// so neither knows the other's address. It ends when the layer is gone,
+// retired by it or by hand. A retire of its own that fails is tried again
+// every round until it succeeds; if a preview is found on the layer then,
+// the layer is marked ready again for it.
+func WatchLayer(ctx workflow.Context, in WatchInput) error {
+	poll, grace := in.Poll, in.Grace
+	if poll <= 0 {
+		poll = 2 * time.Minute
+	}
+	if grace <= 0 {
+		grace = 10 * time.Minute
+	}
+	emptySince, pending := in.EmptySince, in.RetirePending
+	actx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 2 * time.Minute,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval: 10 * time.Second, BackoffCoefficient: 2, MaximumInterval: 5 * time.Minute,
+			NonRetryableErrorTypes: []string{ErrNotALayer},
+		},
+	})
+	for round := 0; round < watchRounds; round++ {
+		if err := workflow.Sleep(ctx, poll); err != nil {
+			return err
+		}
+		var st LayerStatus
+		if err := workflow.ExecuteActivity(actx, a.GetLayerStatus, in.Layer).Get(ctx, &st); err != nil {
+			return err
+		}
+		if !st.Exists {
+			return nil
+		}
+		if pending {
+			if len(st.Members) > 0 {
+				// A preview joined before the failed retire closed the
+				// layer: open it again for its previews.
+				if err := workflow.ExecuteActivity(actx, a.SetReady, SetReadyInput{Layer: in.Layer, Ready: true}).Get(ctx, nil); err != nil {
+					return err
+				}
+				pending, emptySince = false, nil
+				continue
+			}
+		} else {
+			if !st.Ready || st.Newest || len(st.Members) > 0 {
+				emptySince = nil
+				continue
+			}
+			now := workflow.Now(ctx)
+			if emptySince == nil {
+				emptySince = &now
+				continue
+			}
+			if now.Sub(*emptySince) < grace {
+				continue
+			}
+		}
+		cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{WorkflowID: RetireWorkflowID(in.Layer)})
+		err := workflow.ExecuteChildWorkflow(cctx, RetireLayer, RetireInput{Layer: in.Layer}).Get(ctx, nil)
+		var already *temporal.ChildWorkflowExecutionAlreadyStartedError
+		switch {
+		case err == nil:
+			return nil
+		case errors.As(err, &already):
+			// A retire by hand is running; read again next round.
+		case IsHasMembers(err):
+			// A preview joined between the reads; the retire opened the
+			// layer again for it if it had closed it.
+			pending = false
+		default:
+			workflow.GetLogger(ctx).Error("retire failed; the watch tries it again next round", "layer", in.Layer, "error", err)
+			pending = true
+		}
+		emptySince = nil
+	}
+	return workflow.NewContinueAsNewError(ctx, WatchLayer, WatchInput{
+		Layer: in.Layer, Poll: in.Poll, Grace: in.Grace, EmptySince: emptySince, RetirePending: pending,
+	})
+}
