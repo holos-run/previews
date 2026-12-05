@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -375,6 +376,19 @@ func (a *Activities) GetLayer(ctx context.Context, layer string) (LayerSet, erro
 	switch {
 	case machines.IsNotFound(err):
 		return LayerSet{}, nil
+	case machines.IsRefused(err):
+		// machines-api answers the set of an app that no longer exists
+		// with the refusal it gives for an app the caller did not create,
+		// so as not to say whether it exists. The client created every
+		// layer, so one missing from its own apps is gone.
+		gone, lerr := a.gone(ctx, layer)
+		if lerr != nil {
+			return LayerSet{}, lerr
+		}
+		if gone {
+			return LayerSet{}, nil
+		}
+		return LayerSet{}, classify(err)
 	case err != nil:
 		return LayerSet{}, classify(err)
 	case s.Kind != KindLayer || s.Root != "":
@@ -382,6 +396,15 @@ func (a *Activities) GetLayer(ctx context.Context, layer string) (LayerSet, erro
 			fmt.Sprintf("%s is an app of kind %s, not a persistence layer", layer, s.Kind), ErrNotALayer, nil)
 	}
 	return LayerSet{Exists: true, Ready: s.Ready, LayerApps: s.ClientMembers(), Members: s.PersonMembers()}, nil
+}
+
+// gone reports whether app is missing from the client's own apps.
+func (a *Activities) gone(ctx context.Context, app string) (bool, error) {
+	names, err := a.Machines.ListApps(ctx)
+	if err != nil {
+		return false, classify(err)
+	}
+	return !slices.Contains(names, app), nil
 }
 
 // DestroyApp asks machines-api to destroy the app. Its refusal of a layer
@@ -423,8 +446,12 @@ func (a *Activities) GetLayerStatus(ctx context.Context, layer string) (LayerSta
 		return LayerStatus{LayerSet: ls}, err
 	}
 	self, err := a.Machines.GetSet(ctx, layer)
+	if machines.IsNotFound(err) || machines.IsRefused(err) {
+		// Gone since the read above.
+		return LayerStatus{}, nil
+	}
 	if err != nil {
-		return LayerStatus{}, classifyMissing(err)
+		return LayerStatus{}, err
 	}
 	names, err := a.Machines.ListApps(ctx)
 	if err != nil {
@@ -436,7 +463,8 @@ func (a *Activities) GetLayerStatus(ctx context.Context, layer string) (LayerSta
 			continue
 		}
 		s, err := a.Machines.GetSet(ctx, n)
-		if machines.IsNotFound(err) {
+		if machines.IsNotFound(err) || machines.IsRefused(err) {
+			// Gone since the list, or being destroyed.
 			continue
 		}
 		if err != nil {
