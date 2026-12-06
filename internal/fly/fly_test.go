@@ -108,7 +108,7 @@ func TestDeployArgs(t *testing.T) {
 		Image: "ghcr.io/holos-run/onyx-backend:sha-x@sha256:y", Env: map[string]string{"B": "2", "A": "1"}}
 	got := d.Args()
 	want := []string{"deploy", "--app", "onyx-layer-6fb7-background", "--ha=false", "--image", "ghcr.io/holos-run/onyx-backend:sha-x@sha256:y",
-		"--now", "--wait-timeout", "10m", "--config", "../deployment/fly/fly.layer-background.toml", "--env", "A=1", "--env", "B=2"}
+		"--now", "--wait-timeout", "15m", "--config", "../deployment/fly/fly.layer-background.toml", "--env", "A=1", "--env", "B=2"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %q", got)
 	}
