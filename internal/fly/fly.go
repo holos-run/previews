@@ -36,9 +36,12 @@ type Deploy struct {
 	Env map[string]string
 }
 
-// Args are fly's arguments for d.
+// Args are fly's arguments for d. The wait timeout counts the image pull and
+// the app's wakeup probe: the layer's OpenSearch pulls about 1.2 GB and its
+// probe may take 480 s (its fly.toml grace_period). It stays under the
+// deploying activity's 20-minute StartToCloseTimeout.
 func (d Deploy) Args() []string {
-	args := []string{"deploy", "--app", d.App, "--ha=false", "--image", d.Image, "--now", "--wait-timeout", "10m"}
+	args := []string{"deploy", "--app", d.App, "--ha=false", "--image", d.Image, "--now", "--wait-timeout", "15m"}
 	if d.Config != "" {
 		args = append(args, "--config", d.Config)
 	}
