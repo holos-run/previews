@@ -85,6 +85,12 @@ type Activities struct {
 	// Mirror, when set, copies each deploy's image into the app's own
 	// repository first, through machines-api's registry front.
 	Mirror ImageMirror
+	// Fork finds the fork's default branch head and its alembic files,
+	// and Temporal reads earlier builds, for the poll.
+	Fork     ForkWatcher
+	Temporal WorkflowDescriber
+	// Heads, when set, remembers each commit's alembic head.
+	Heads *HeadCache
 	// Beat is how often a long activity heartbeats.
 	Beat time.Duration
 	// Now is the clock, time.Now when nil.

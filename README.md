@@ -95,6 +95,72 @@ done.
   the first index. The worker reads those lines from machines-api's logs, as
   the apps' creator.
 
+## Poll the fork for schema changes
+
+The worker keeps a Temporal Schedule, `poll-schema`, that starts the
+workflow `PollSchema` every 10 minutes (`PREVIEWS_POLL_INTERVAL`), so a
+schema change makes a new layer without anyone starting the build. Once
+the worker's version is the deployment's current version, the worker
+creates the Schedule, or updates the one there, so deploying the worker is
+all it takes: the workers' token holds `previews:write`, which makes
+schedules (distro `docs/temporal.md`, Roles). A version that is not
+current, or never becomes current, leaves the Schedule alone. A poll still
+running when the next is due is skipped, and polls missed while Temporal
+was down are not run in a burst. Each poll:
+
+1. Starts the watch of each ready layer that has none running, as for a
+   layer built by hand before the watch existed. The watch retires an
+   older layer once it has no members; the poll retires nothing itself.
+2. Reads the fork's default branch and its head commit, anonymously (two
+   calls of GitHub's API, 12 an hour of the 60 an address may make), and
+   the alembic head of `backend/alembic/versions/` at that commit: the
+   revision no other revision names as its `down_revision`, which may be a
+   tuple for a merge revision. The files come from the commit's tarball on
+   `codeload.github.com`, read in memory (at most 8 MiB of them), once per
+   commit while the worker runs. More than one head, or a head that is not
+   12 hex digits, fails the poll and builds nothing; so does GitHub's rate
+   limit, primary or secondary, until the next poll.
+3. Reads the layer `onyx-layer-<first four>`. A layer of that name that
+   exists with another `schema` fails the poll, loudly
+   (`LayerOfAnotherSchema`): machines-api serves no app's parameters, so
+   the poll asks for the layer's create again, which machines-api answers
+   with a success that changes nothing for the same schema and a refusal
+   for another.
+4. Reads the latest `build-<layer>` and `retire-<layer>` in Temporal, and
+   starts the build with the head's revision and commit unless:
+   - a retire or a build of the layer is running;
+   - the layer is ready;
+   - a person terminated or cancelled the last build: it stays stopped,
+     unless the poll started it for an older commit;
+   - the last build failed or timed out for the same commit less than 6
+     hours ago (`PollInput.RetryFailedAfter`), so a failing build is not
+     started every poll. A new commit on the branch starts it at once;
+   - the last build completed but the layer is not ready, as a retire
+     left it part way: the watch, or a person, sees to it.
+
+   A layer retired since its build, and the head again, is built again. A
+   build the poll starts carries the commit in its memo, which is how a
+   later poll knows what a failed build was for. The namespace keeps a
+   closed workflow for 3 days; after that the poll knows only the layer.
+
+Run a poll now, as the starter, and print what it did:
+
+```sh
+go run ./cmd/previews poll-schema --wait
+```
+
+Each start of a current worker writes the Schedule's interval, action and
+policies again, so a change made to them by hand lasts until the next
+restart; only a pause is kept. `PREVIEWS_POLL_INTERVAL=off` (or `0`)
+pauses the Schedule, with a note; set again, the worker unpauses only its
+own pause, not one a person made.
+
+**Rollouts.** A version waits to be current before it writes the Schedule.
+After a rollback to a version that does not know `PollSchema`, the
+Schedule stays, and each poll fails until a version that knows it is
+current again, or a person pauses the Schedule
+(`temporal schedule toggle --schedule-id poll-schema --pause`).
+
 ## Retire a layer
 
 ```sh
@@ -132,6 +198,11 @@ setup and first index are never suspended.
   database work.
 - **Retire is triggered by a poll**, every 2 minutes with a 10-minute
   grace, not by machines-api calling the worker.
+- **The schema poll reads the fork's default branch, not `main`.** The fork
+  has no `main` to poll: its default is the dated `holos-*` branch of its
+  last sync with upstream, which a sync moves.
+- **The schema poll retires nothing.** Each ready layer's watch retires it;
+  the poll only starts a watch that is missing.
 
 ## Configuration
 
@@ -153,11 +224,12 @@ The worker's environment, with the defaults:
 | `PREVIEWS_IMAGE_REGISTRY`, `PREVIEWS_IMAGE_NAMESPACE` | `ghcr.io`, `holos-run` |
 | `PREVIEWS_FLY` | `/usr/local/bin/fly` |
 | `PREVIEWS_WORK_DIR` | `/tmp/previews` |
+| `PREVIEWS_POLL_INTERVAL` | `10m`: how often the Schedule `poll-schema` polls the fork; at least `1m`, or `off` or `0` to pause it |
 
 The worker reaches machines-api and the apps' domain on marina, Keycloak and
-Temporal on shipyard, `api.github.com` to check a commit's branch,
-`codeload.github.com` for the fork's deploy files and `ghcr.io` for the
-images' digests.
+Temporal on shipyard, `api.github.com` to check a commit's branch and read
+the default branch's head, `codeload.github.com` for the fork's deploy files
+and alembic versions, and `ghcr.io` for the images' digests.
 
 ## Development
 
@@ -168,7 +240,8 @@ docker build --platform linux/amd64 -t previews-worker:dev .
 ```
 
 The workflow tests use Temporal's test suite against an in-memory
-machines-api (`internal/layer/fake_test.go`).
+machines-api (`internal/layer/fake_test.go`), and the poll's against a fake
+fork and Temporal (`internal/layer/poll_test.go`).
 
 ## License
 

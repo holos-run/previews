@@ -2,6 +2,10 @@
 //
 //	previews build-layer --schema <revision> --commit <sha> [--name <layer>] [--wait]
 //	previews retire-layer <layer> [--wait]
+//	previews poll-schema [--wait]
+//
+// poll-schema runs the Schedule poll-schema's poll once, now: it builds a
+// layer for the alembic head of the fork's default branch if there is none.
 //
 // It dials Temporal as the person running it, with a token from a command,
 // such as the docs' tok function (holos-run/distro docs/temporal.md):
@@ -38,6 +42,7 @@ import (
 const usage = `usage:
   previews build-layer --schema <revision> --commit <sha> [--name <layer>] [--wait]
   previews retire-layer <layer> [--wait]
+  previews poll-schema [--wait]
 `
 
 func main() {
@@ -118,6 +123,16 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return errors.New(usage)
 		}
 		return start(ctx, out, layer.RetireWorkflowID(name), layer.RetireLayerName, layer.RetireInput{Layer: name}, *wait, &layer.RetireResult{})
+	case "poll-schema":
+		fs := flag.NewFlagSet("poll-schema", flag.ContinueOnError)
+		wait := fs.Bool("wait", false, "wait for the poll and print its result")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New(usage)
+		}
+		return start(ctx, out, layer.PollScheduleID+"-now", layer.PollSchemaName, layer.PollInput{}, *wait, &layer.PollResult{})
 	default:
 		return errors.New(usage)
 	}

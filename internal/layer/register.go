@@ -10,7 +10,8 @@ import (
 // version they started on, which the controller keeps until they close. The
 // watch runs for the layer's life, so it moves to the current version at its
 // next task (auto-upgrade): its code must stay replay-compatible, and it
-// continues as new every watchRounds reads.
+// continues as new every watchRounds reads. The poll, which the Schedule
+// poll-schema starts, is short and pinned.
 func Register(w worker.Registry, acts *Activities) {
 	w.RegisterWorkflowWithOptions(BuildLayer, workflow.RegisterOptions{
 		Name: BuildLayerName, VersioningBehavior: workflow.VersioningBehaviorPinned,
@@ -20,6 +21,9 @@ func Register(w worker.Registry, acts *Activities) {
 	})
 	w.RegisterWorkflowWithOptions(WatchLayer, workflow.RegisterOptions{
 		Name: WatchLayerName, VersioningBehavior: workflow.VersioningBehaviorAutoUpgrade,
+	})
+	w.RegisterWorkflowWithOptions(PollSchema, workflow.RegisterOptions{
+		Name: PollSchemaName, VersioningBehavior: workflow.VersioningBehaviorPinned,
 	})
 	w.RegisterActivity(acts)
 }
