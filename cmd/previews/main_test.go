@@ -89,3 +89,17 @@ func TestRetireLayer(t *testing.T) {
 		t.Fatal("a retire with no layer must be refused")
 	}
 }
+
+func TestPollSchema(t *testing.T) {
+	f := withFake(t)
+	var out bytes.Buffer
+	if err := run(context.Background(), []string{"poll-schema"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if f.opts.ID != "poll-schema-now" || f.opts.TaskQueue != layer.TaskQueue || f.wf != layer.PollSchemaName {
+		t.Fatalf("started %+v %v", f.opts, f.wf)
+	}
+	if _, ok := f.args[0].(layer.PollInput); !ok {
+		t.Fatalf("input %#v", f.args[0])
+	}
+}
