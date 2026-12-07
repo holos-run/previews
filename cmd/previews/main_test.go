@@ -58,6 +58,10 @@ func TestBuildLayer(t *testing.T) {
 	if in.Schema != "6fb778103ec0" || in.Layer() != "onyx-layer-6fb7" {
 		t.Fatalf("input %+v", in)
 	}
+	// The poll reads the commit of a failed build from its memo.
+	if f.opts.Memo[layer.MemoCommit] != strings.Repeat("a", 40) || f.opts.Memo[layer.MemoSchema] != "6fb778103ec0" {
+		t.Fatalf("memo %v", f.opts.Memo)
+	}
 	if !strings.Contains(out.String(), "build-onyx-layer-6fb7 run run-1") {
 		t.Fatalf("output %q", out.String())
 	}

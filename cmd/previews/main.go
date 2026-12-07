@@ -103,7 +103,10 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if err := in.Validate(); err != nil {
 			return err
 		}
-		return start(ctx, out, layer.BuildWorkflowID(in.Layer()), layer.BuildLayerName, in, *wait, &layer.BuildResult{})
+		// The memo the poll's builds carry, so a later poll knows the commit
+		// a failed build was for.
+		memo := map[string]any{layer.MemoCommit: in.Commit, layer.MemoSchema: in.Schema}
+		return start(ctx, out, layer.BuildWorkflowID(in.Layer()), layer.BuildLayerName, in, memo, *wait, &layer.BuildResult{})
 	case "retire-layer":
 		fs := flag.NewFlagSet("retire-layer", flag.ContinueOnError)
 		wait := fs.Bool("wait", false, "wait for the retire and print its result")
@@ -122,7 +125,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if name == "" {
 			return errors.New(usage)
 		}
-		return start(ctx, out, layer.RetireWorkflowID(name), layer.RetireLayerName, layer.RetireInput{Layer: name}, *wait, &layer.RetireResult{})
+		return start(ctx, out, layer.RetireWorkflowID(name), layer.RetireLayerName, layer.RetireInput{Layer: name}, nil, *wait, &layer.RetireResult{})
 	case "poll-schema":
 		fs := flag.NewFlagSet("poll-schema", flag.ContinueOnError)
 		wait := fs.Bool("wait", false, "wait for the poll and print its result")
@@ -132,13 +135,13 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if fs.NArg() != 0 {
 			return errors.New(usage)
 		}
-		return start(ctx, out, layer.PollScheduleID+"-now", layer.PollSchemaName, layer.PollInput{}, *wait, &layer.PollResult{})
+		return start(ctx, out, layer.PollScheduleID+"-now", layer.PollSchemaName, layer.PollInput{}, nil, *wait, &layer.PollResult{})
 	default:
 		return errors.New(usage)
 	}
 }
 
-func start(ctx context.Context, out io.Writer, id, wf string, in any, wait bool, result any) error {
+func start(ctx context.Context, out io.Writer, id, wf string, in any, memo map[string]any, wait bool, result any) error {
 	c, closeFn, err := dial()
 	if err != nil {
 		return err
@@ -151,6 +154,7 @@ func start(ctx context.Context, out io.Writer, id, wf string, in any, wait bool,
 		// finished one may run again.
 		WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
 		WorkflowIDReusePolicy:    enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+		Memo:                     memo,
 	}, wf, in)
 	if err != nil {
 		return err
