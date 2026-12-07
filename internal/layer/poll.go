@@ -43,8 +43,8 @@ const (
 	PollScheduleID = "poll-schema"
 )
 
-// Memo keys a build started by the poll carries, so a later poll knows
-// which commit a failed build was for.
+// Memo keys a build carries, started by the poll or by the starter, so a
+// later poll knows which commit a failed build was for.
 const (
 	MemoCommit = "commit"
 	MemoSchema = "schema"
@@ -193,7 +193,8 @@ type WorkflowState struct {
 	// Stopped is a run a person terminated or cancelled.
 	Stopped   bool      `json:"stopped"`
 	CloseTime time.Time `json:"close_time"`
-	// Commit is the commit in the run's memo, when the poll started it.
+	// Commit is the commit in the run's memo, which the poll and the
+	// starter set; a build started without it has none.
 	Commit string `json:"commit,omitempty"`
 }
 
@@ -273,9 +274,10 @@ type PollResult struct {
 //   - A ready layer needs nothing.
 //   - A build a person terminated or cancelled is left stopped, unless the
 //     poll started it for an older commit.
-//   - A failed build is started again for a new commit, or for the same
-//     commit once retryAfter has passed since it closed, so a build that
-//     fails is not started again every poll.
+//   - A failed build is started again for a new commit, or for a commit
+//     its memo does not name, or for the same commit once retryAfter has
+//     passed since it closed, so a build that fails is not started again
+//     every poll.
 //   - A layer whose last build completed but that is not ready is closed to
 //     joins by a retire that has not finished; the watch, or a person, sees
 //     to it.
@@ -294,7 +296,13 @@ func decide(ls LayerSet, wf LayerWorkflows, head Head, now time.Time, retryAfter
 		}
 		return false, "its last build was stopped by a person"
 	case wf.Build.Failed:
-		if wf.Build.Commit != "" && wf.Build.Commit != head.Commit {
+		if wf.Build.Commit != head.Commit {
+			if wf.Build.Commit == "" {
+				// A build started without the memo, as by hand before the
+				// starter set it, is for no commit the poll knows: it is
+				// started again once, now with the memo.
+				return true, "its last build failed for a commit not in its memo"
+			}
 			return true, "its last build failed for commit " + wf.Build.Commit
 		}
 		if next := wf.Build.CloseTime.Add(retryAfter); now.Before(next) {

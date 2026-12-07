@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -242,10 +243,20 @@ func (s *pollSuite) TestFailedBuildIsNotHammered() {
 
 func (s *pollSuite) TestFailedBuildIsStartedAgainAfterTheBackoff() {
 	s.expectBuild()
-	s.tmp.put(BuildWorkflowID("onyx-layer-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, s.now.Add(-7*time.Hour), "")
+	s.tmp.put(BuildWorkflowID("onyx-layer-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, s.now.Add(-7*time.Hour), commit)
 	res := s.poll()
 	s.True(res.Started)
 	s.Equal("its last build failed more than 6h0m0s ago", res.Reason)
+}
+
+func (s *pollSuite) TestFailedBuildWithNoCommitInItsMemoIsStartedAgain() {
+	// A build started by hand without the memo failed a minute ago: the
+	// poll cannot tell it was for the head, so it starts the head's build.
+	s.expectBuild()
+	s.tmp.put(BuildWorkflowID("onyx-layer-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, s.now.Add(-time.Minute), "")
+	res := s.poll()
+	s.True(res.Started)
+	s.Equal("its last build failed for a commit not in its memo", res.Reason)
 }
 
 func (s *pollSuite) TestFailedBuildIsStartedAgainForANewCommit() {
@@ -337,6 +348,9 @@ func TestDecide(t *testing.T) {
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	head := Head{Commit: commit, Schema: schema}
 	built := LayerWorkflows{Build: WorkflowState{Exists: true, CloseTime: now.Add(-time.Hour)}}
+	failed := func(c string) LayerWorkflows {
+		return LayerWorkflows{Build: WorkflowState{Exists: true, Failed: true, CloseTime: now.Add(-time.Hour), Commit: c}}
+	}
 	for _, tc := range []struct {
 		name  string
 		ls    LayerSet
@@ -349,6 +363,10 @@ func TestDecide(t *testing.T) {
 		{"closed by a retire part way", LayerSet{Exists: true}, built, false},
 		{"not ready, no record", LayerSet{Exists: true}, LayerWorkflows{}, true},
 		{"retired", LayerSet{}, built, true},
+		{"failed for the head, an hour ago", LayerSet{Exists: true}, failed(commit), false},
+		{"failed for another commit", LayerSet{Exists: true}, failed(strings.Repeat("b", 40)), true},
+		{"failed with no commit in its memo", LayerSet{Exists: true}, failed(""), true},
+		{"stopped by a person, no commit in its memo", LayerSet{Exists: true}, LayerWorkflows{Build: WorkflowState{Exists: true, Stopped: true}}, false},
 	} {
 		if start, why := decide(tc.ls, tc.wf, head, now, 6*time.Hour); start != tc.start {
 			t.Errorf("%s: start %v (%s)", tc.name, start, why)

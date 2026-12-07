@@ -134,13 +134,14 @@ was down are not run in a burst. Each poll:
      unless the poll started it for an older commit;
    - the last build failed or timed out for the same commit less than 6
      hours ago (`PollInput.RetryFailedAfter`), so a failing build is not
-     started every poll. A new commit on the branch starts it at once;
+     started every poll. A new commit on the branch starts it at once, and
+     so does a failed build whose memo names no commit;
    - the last build completed but the layer is not ready, as a retire
      left it part way: the watch, or a person, sees to it.
 
    A layer retired since its build, and the head again, is built again. A
-   build the poll starts carries the commit in its memo, which is how a
-   later poll knows what a failed build was for. The namespace keeps a
+   build the poll or `build-layer` starts carries the commit in its memo,
+   which is how a later poll knows what a failed build was for. The namespace keeps a
    closed workflow for 3 days; after that the poll knows only the layer.
 
 Run a poll now, as the starter, and print what it did:
