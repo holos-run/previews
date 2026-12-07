@@ -2,6 +2,7 @@ package layer
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -137,5 +138,83 @@ func TestWaitLogSkipsUntimedLinesAndFailsFast(t *testing.T) {
 	var ae *temporal.ApplicationError
 	if !errors.As(err, &ae) || ae.Type() != ErrSetupFailed || !ae.NonRetryable() {
 		t.Fatalf("want a non-retryable ErrSetupFailed, got %v", err)
+	}
+}
+
+// TestTemporaryRefusalIsRetryable: machines-api's refusal for a moment (a
+// 403 with Retry-After) is retried by every activity that reads the layer,
+// never taken for a lasting refusal, a gone layer or another schema's; a
+// lasting refusal still fails at once.
+func TestTemporaryRefusalIsRetryable(t *testing.T) {
+	var ts testsuite.WorkflowTestSuite
+	env := ts.NewTestActivityEnvironment()
+	m := newFakeMachines()
+	in := BuildInput{Schema: schema, Commit: commit}
+	layer := in.Layer()
+	t0 := time.Now().Add(-time.Hour)
+	ready := t0.Add(time.Minute)
+	m.apps[layer] = &fakeApp{kind: KindLayer, client: true, created: t0, readyAt: &ready, params: map[string]string{"schema": schema}}
+	acts := &Activities{Machines: m}
+	env.RegisterActivity(acts)
+	retryable := func(what string, err error) {
+		t.Helper()
+		var ae *temporal.ApplicationError
+		if err == nil || (errors.As(err, &ae) && ae.NonRetryable()) {
+			t.Errorf("%s with a refusal for a moment = %v, want a retryable error", what, err)
+		}
+	}
+	// A newer layer, not ready, so the newest check reads it too.
+	m.apps["onyx-layer-0000"] = &fakeApp{kind: KindLayer, client: true, created: t0.Add(time.Minute)}
+	// GetLayerStatus reads the layer's set, then its own set again (once
+	// taken for a layer gone, which ended the watch), then the client's
+	// apps, then each other app's set. Each refused in turn.
+	for skip, call := range []string{"set " + layer, "set " + layer, "list", "set onyx-layer-0000"} {
+		m.later, m.laterAfter, m.calls = 1, skip, nil
+		v, err := env.ExecuteActivity(acts.GetLayerStatus, layer)
+		what := fmt.Sprintf("GetLayerStatus with call %d (%s) refused", skip+1, call)
+		if got := m.callsLike("later "); len(got) != 1 || got[0] != "later "+call {
+			t.Fatalf("%s: refused %v", what, got)
+		}
+		if err == nil {
+			var st LayerStatus
+			_ = v.Get(&st)
+			t.Errorf("%s = %+v, want a retryable error", what, st)
+			continue
+		}
+		retryable(what, err)
+	}
+	m.laterAfter = 0
+	m.later = 1
+	_, err := env.ExecuteActivity(acts.ListReadyLayers)
+	retryable("ListReadyLayers", err)
+	m.later = 1
+	_, err = env.ExecuteActivity(acts.CheckLayerSchema, in)
+	retryable("CheckLayerSchema's read", err)
+	// The schema check's create again refused for a moment is not
+	// another schema's layer.
+	m.later, m.laterOnly = 1, "create "
+	_, err = env.ExecuteActivity(acts.CheckLayerSchema, in)
+	retryable("CheckLayerSchema's create", err)
+	m.later, m.laterOnly = 1, ""
+	_, err = env.ExecuteActivity(acts.CreateApp, machines.CreateApp{Name: "x"})
+	retryable("CreateApp", err)
+
+	// Once machines-api answers, the read succeeds.
+	m.later = 0
+	v, err := env.ExecuteActivity(acts.GetLayerStatus, layer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st LayerStatus
+	_ = v.Get(&st)
+	if !st.Exists || !st.Ready || !st.Newest {
+		t.Fatalf("status %+v", st)
+	}
+	// A lasting refusal still fails at once.
+	m.refuseCreate = "Kind persistence-layer is not created by the client previews-worker."
+	_, err = env.ExecuteActivity(acts.CreateApp, machines.CreateApp{Name: "x"})
+	var ae *temporal.ApplicationError
+	if !errors.As(err, &ae) || ae.Type() != ErrRefused || !ae.NonRetryable() {
+		t.Fatalf("a lasting refusal = %v, want non-retryable %s", err, ErrRefused)
 	}
 }

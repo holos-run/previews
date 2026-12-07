@@ -266,6 +266,49 @@ func (s *layerSuite) TestWatchRetiresAnOldLayerOnceItsLastPreviewIsGone() {
 	s.Less(s.m.destroyedAt.Sub(start), 40*time.Minute)
 }
 
+// TestWatchSurvivesARefusalForAMoment: machines-api answers the watch's
+// reads for a while with its refusal for a moment, a 403 with Retry-After,
+// as on 2026-12-07 when it could not read its app records; the watch
+// retries them and goes on to retire the layer, rather than end. The first
+// refused read is the status read's second read of the layer's own set,
+// which a lasting refusal answers for a layer that is gone.
+func (s *layerSuite) TestWatchSurvivesARefusalForAMoment() {
+	old := time.Now().Add(-48 * time.Hour)
+	s.builtLayer("onyx-layer-1111", old)
+	s.builtLayer("onyx-layer-2222", old.Add(24*time.Hour))
+	s.env.RegisterDelayedCallback(func() {
+		s.m.mu.Lock()
+		defer s.m.mu.Unlock()
+		s.m.later, s.m.laterAfter = 6, 1
+	}, 90*time.Second)
+	s.env.ExecuteWorkflow(WatchLayerName, WatchInput{Layer: "onyx-layer-1111", Poll: time.Minute, Grace: 5 * time.Minute})
+	s.NoError(s.env.GetWorkflowError())
+	later := s.m.callsLike("later ")
+	s.Len(later, 6)
+	s.Equal("later set onyx-layer-1111", later[0])
+	s.False(s.m.exists("onyx-layer-1111"))
+	s.True(s.m.exists("onyx-layer-2222"))
+}
+
+// TestBuildSurvivesARefusalForAMoment: the build's create of the layer,
+// refused for a moment, is retried rather than end the build.
+func (s *layerSuite) TestBuildSurvivesARefusalForAMoment() {
+	s.expectWatch(BuildInput{Schema: schema}.Layer())
+	s.m.later, s.m.laterOnly = 3, "create "
+	s.env.ExecuteWorkflow(BuildLayerName, BuildInput{Schema: schema, Commit: commit})
+	s.NoError(s.env.GetWorkflowError())
+	s.Len(s.m.callsLike("later create "), 3)
+}
+
+// TestBuildGivesUpOnALongRefusalForAMoment: the retries of a refusal for a
+// moment stay within the activity's attempts.
+func (s *layerSuite) TestBuildGivesUpOnALongRefusalForAMoment() {
+	s.m.later, s.m.laterOnly = 1000, "create "
+	s.env.ExecuteWorkflow(BuildLayerName, BuildInput{Schema: schema, Commit: commit})
+	s.Error(s.env.GetWorkflowError())
+	s.Len(s.m.callsLike("later create "), 20)
+}
+
 func (s *layerSuite) TestWatchRetriesARetireThatFailedPartWay() {
 	old := time.Now().Add(-48 * time.Hour)
 	s.builtLayer("onyx-layer-1111", old)

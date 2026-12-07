@@ -23,7 +23,10 @@ The Temporal worker and starter of the persistence-layer workflows
 - **Activities are idempotent.** Each may run again after any failure, and
   must find what an earlier attempt did and go on. A refusal from
   machines-api that the same call would meet again is non-retryable
-  (`ErrRefused`); anything else is retried.
+  (`ErrRefused`); anything else is retried. `machines.IsRefused` is a
+  4xx other than 404 and 429 with no `Retry-After` header: machines-api
+  marks a refusal for a moment, such as its 403 "Try again in a minute",
+  with one. Never match its text.
 - **Workflows are deterministic.** No clock, randomness, network or
   goroutines in a workflow: use `workflow.Now`, `workflow.Sleep` and
   activities.
