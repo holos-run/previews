@@ -53,6 +53,13 @@ type fakeMachines struct {
 	quiet bool
 	// indexFails makes the background's first boots log an index failure.
 	indexFails int
+	// later answers that many of the next creates, set reads and app
+	// lists with machines-api's refusal for a moment (refusalLater), only
+	// those whose call begins with laterOnly when it is set, and only once
+	// laterAfter of them have been answered.
+	later      int
+	laterOnly  string
+	laterAfter int
 }
 
 func newFakeMachines() *fakeMachines {
@@ -64,6 +71,27 @@ func (f *fakeMachines) record(call string) { f.calls = append(f.calls, call) }
 
 func refusal(status int, msg string) error {
 	return &machines.Error{Method: "X", Path: "/", Status: status, Message: msg}
+}
+
+// refusalLater is machines-api's refusal of a call it could not answer for
+// a moment, a 403 with a Retry-After.
+func refusalLater() error {
+	return &machines.Error{Method: "X", Path: "/", Status: http.StatusForbidden, RetryAfter: time.Minute,
+		Message: "machines-api could not read or write the platform's app records in the cluster's Kubernetes API. Try again in a minute."}
+}
+
+// temporary reports whether the call is answered with refusalLater.
+func (f *fakeMachines) temporary(call string) bool {
+	if f.later <= 0 || !strings.HasPrefix(call, f.laterOnly) {
+		return false
+	}
+	if f.laterAfter > 0 {
+		f.laterAfter--
+		return false
+	}
+	f.later--
+	f.record("later " + call)
+	return true
 }
 
 func notFound(name string) error { return refusal(http.StatusNotFound, "App "+name+" not found.") }
@@ -115,6 +143,9 @@ func (f *fakeMachines) CreateApp(_ context.Context, in machines.CreateApp) error
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("create " + in.Name)
+	if f.temporary("create " + in.Name) {
+		return refusalLater()
+	}
 	if f.refuseCreate != "" {
 		return refusal(http.StatusUnprocessableEntity, f.refuseCreate)
 	}
@@ -192,6 +223,9 @@ func (f *fakeMachines) set(name string, a *fakeApp) *machines.Set {
 func (f *fakeMachines) GetSet(_ context.Context, name string) (*machines.Set, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.temporary("set " + name) {
+		return nil, refusalLater()
+	}
 	a, ok := f.apps[name]
 	if !ok || a.destroying {
 		// As machines-api answers the set of an app that is gone: the
@@ -236,6 +270,9 @@ func (f *fakeMachines) SetReady(_ context.Context, name string, ready bool) (*ma
 func (f *fakeMachines) ListApps(context.Context) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.temporary("list") {
+		return nil, refusalLater()
+	}
 	var out []string
 	for n, a := range f.apps {
 		if a.client {

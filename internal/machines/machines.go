@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -42,6 +43,13 @@ type Error struct {
 	Method, Path string
 	Status       int
 	Message      string
+	// RetryAfter is the wait machines-api's Retry-After header asked for,
+	// at least a second when it sent one, and zero when it sent none.
+	// machines-api sends it with a refusal it answers for a moment only,
+	// such as "could not read or write the platform's app records ... Try
+	// again in a minute", which it answers with a 403 so that flyctl does
+	// not retry it.
+	RetryAfter time.Duration
 }
 
 func (e *Error) Error() string {
@@ -55,11 +63,13 @@ func IsNotFound(err error) bool {
 	return errors.As(err, &e) && e.Status == http.StatusNotFound
 }
 
-// IsRefused reports whether err is a refusal, a 4xx other than 404 and
-// 429, which the same call repeated will meet again.
+// IsRefused reports whether err is a lasting refusal, which the same call
+// repeated will meet again: a 4xx other than 404 and 429 that carries no
+// Retry-After.
 func IsRefused(err error) bool {
 	var e *Error
-	return errors.As(err, &e) && e.Status >= 400 && e.Status < 500 && e.Status != http.StatusNotFound && e.Status != http.StatusTooManyRequests
+	return errors.As(err, &e) && e.Status >= 400 && e.Status < 500 && e.Status != http.StatusNotFound && e.Status != http.StatusTooManyRequests &&
+		e.RetryAfter == 0
 }
 
 // CreateApp is an app to create with its Holos kind.
@@ -303,7 +313,7 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 		return fmt.Errorf("machines-api %s %s: %w", method, path, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return &Error{Method: method, Path: path, Status: resp.StatusCode, Message: sentence(b)}
+		return &Error{Method: method, Path: path, Status: resp.StatusCode, Message: sentence(b), RetryAfter: retryAfter(resp.Header.Get("Retry-After"), time.Now())}
 	}
 	if out == nil || len(bytes.TrimSpace(b)) == 0 {
 		return nil
@@ -312,6 +322,22 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 		return fmt.Errorf("machines-api %s %s: %w", method, path, err)
 	}
 	return nil
+}
+
+// retryAfter reads a Retry-After header, delay-seconds or an HTTP date, as
+// at least a second, or zero when there is none.
+func retryAfter(v string, now time.Time) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	d := time.Second
+	if n, err := strconv.Atoi(v); err == nil {
+		d = time.Duration(n) * time.Second
+	} else if at, err := http.ParseTime(v); err == nil {
+		d = at.Sub(now).Round(time.Second)
+	}
+	return max(d, time.Second)
 }
 
 // sentence is the refusal's text: machines-api answers {"error": "..."}

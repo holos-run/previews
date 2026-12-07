@@ -3,9 +3,11 @@ package machines
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 type staticToken string
@@ -88,5 +90,63 @@ func TestClientCalls(t *testing.T) {
 	lines, next, err := c.Logs(ctx, "bg", "")
 	if err != nil || len(lines) != 1 || next != "t2" || lines[0].Time.IsZero() {
 		t.Fatalf("logs %v %q %v", lines, next, err)
+	}
+}
+
+// TestTemporaryRefusal: machines-api's 403 that asks for a retry carries a
+// Retry-After, and is no lasting refusal; the same 403 without one is, and
+// a 5xx or a 429 is not.
+func TestTemporaryRefusal(t *testing.T) {
+	const later = "machines-api could not read or write the platform's app records in the cluster's Kubernetes API. Try again in a minute."
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/apps/later/set", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": later})
+	})
+	mux.HandleFunc("GET /v1/apps/never/set", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"A person's token reaches only the apps the person created with the Machines service, and app never is not one of them."}`))
+	})
+	mux.HandleFunc("GET /v1/apps/down/set", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"machines-api could not read or write the records of down's set."}`))
+	})
+	mux.HandleFunc("GET /v1/apps/slow/set", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, Org: "marina", Tokens: staticToken("tok")}
+	ctx := context.Background()
+
+	_, err := c.GetSet(ctx, "later")
+	var e *Error
+	if IsRefused(err) || !errors.As(err, &e) || e.Status != http.StatusForbidden || e.RetryAfter != time.Minute || e.Message != later {
+		t.Fatalf("a 403 with Retry-After = %#v, want not refused, with its wait", err)
+	}
+	if _, err := c.GetSet(ctx, "never"); !IsRefused(err) {
+		t.Fatalf("a 403 with no Retry-After = %v, want refused", err)
+	}
+	for _, app := range []string{"down", "slow"} {
+		if _, err := c.GetSet(ctx, app); err == nil || IsRefused(err) {
+			t.Fatalf("%s = %v, want an error, not refused", app, err)
+		}
+	}
+}
+
+func TestRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 7, 1, 25, 0, 0, time.UTC)
+	for v, want := range map[string]time.Duration{
+		"":                              0,
+		"60":                            time.Minute,
+		"0":                             time.Second,
+		"soon":                          time.Second,
+		"Mon, 07 Dec 2026 01:27:00 GMT": 2 * time.Minute,
+		"Mon, 07 Dec 2026 01:20:00 GMT": time.Second,
+	} {
+		if got := retryAfter(v, now); got != want {
+			t.Errorf("retryAfter(%q) = %v, want %v", v, got, want)
+		}
 	}
 }
