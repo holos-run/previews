@@ -170,14 +170,15 @@ func BuildLayer(ctx workflow.Context, in BuildInput) (BuildResult, error) {
 		if err := workflow.ExecuteActivity(deploying(ctx), a.Deploy, DeployInput{Commit: in.Commit, Deploy: d}).Get(ctx, &res); err != nil {
 			return out, fmt.Errorf("deploy %s: %w", d.App, err)
 		}
-		log.Info("deployed", "app", d.App, "unchanged", res.Unchanged)
+		log.Info("deployed", "app", d.App, "unchanged", res.Unchanged, "not_started", res.NotStarted)
 		if la.Suffix == Background {
 			// Clocks of two clusters: allow for a little skew.
 			since = res.StartedAt.Add(-time.Minute)
-			if res.Unchanged {
+			if res.Unchanged || res.NotStarted {
 				// The deploy left the Machine as it was, as when a build
-				// runs again with the same image: nothing booted, so
-				// restart it for its setup to run and log again.
+				// runs again with the same image, or left it suspended, as
+				// a rebuild of a layer with no previews does: nothing
+				// booted, so start it for its setup to run and log again.
 				since = workflow.Now(ctx).Add(-time.Minute)
 				if err := workflow.ExecuteActivity(quick(ctx), a.RestartApp, d.App).Get(ctx, nil); err != nil {
 					return out, fmt.Errorf("restart %s: %w", d.App, err)

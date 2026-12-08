@@ -192,20 +192,29 @@ type DeployInput struct {
 type DeployResult struct {
 	StartedAt time.Time `json:"started_at"`
 	Unchanged bool      `json:"unchanged"`
+	// NotStarted is a deploy that left a Machine of the app stopped or
+	// suspended: fly deploy updates such a Machine and leaves it so, and
+	// machines-api suspends a layer's background while it has no previews.
+	NotStarted bool `json:"not_started"`
 }
 
 // machineKeys are the app's Machines by ID, with their instance and
-// version.
-func (a *Activities) machineKeys(ctx context.Context, app string) (map[string]string, error) {
+// version, and whether any of them is stopped or suspended, which only a
+// start brings up.
+func (a *Activities) machineKeys(ctx context.Context, app string) (map[string]string, bool, error) {
 	ms, err := a.Machines.ListMachines(ctx, app)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	out := make(map[string]string, len(ms))
+	notStarted := false
 	for _, m := range ms {
 		out[m.ID] = m.InstanceID + "/" + m.Version
+		if m.State == "stopped" || m.State == "suspended" {
+			notStarted = true
+		}
 	}
-	return out, nil
+	return out, notStarted, nil
 }
 
 // Deploy runs fly deploy for one layer app with a token minted for it. A
@@ -218,7 +227,7 @@ func (a *Activities) Deploy(ctx context.Context, in DeployInput) (DeployResult, 
 	if err != nil {
 		return DeployResult{}, err
 	}
-	before, err := a.machineKeys(ctx, in.Deploy.App)
+	before, _, err := a.machineKeys(ctx, in.Deploy.App)
 	if err != nil {
 		return DeployResult{}, classifyMissing(err)
 	}
@@ -244,11 +253,11 @@ func (a *Activities) Deploy(ctx context.Context, in DeployInput) (DeployResult, 
 	if err != nil {
 		return DeployResult{}, err
 	}
-	after, err := a.machineKeys(ctx, in.Deploy.App)
+	after, notStarted, err := a.machineKeys(ctx, in.Deploy.App)
 	if err != nil {
 		return DeployResult{}, classifyMissing(err)
 	}
-	return DeployResult{StartedAt: started, Unchanged: len(before) > 0 && maps.Equal(before, after)}, nil
+	return DeployResult{StartedAt: started, Unchanged: len(before) > 0 && maps.Equal(before, after), NotStarted: notStarted}, nil
 }
 
 // WaitLogInput is a log line to wait for.

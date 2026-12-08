@@ -49,6 +49,9 @@ type fakeMachines struct {
 	failDelete map[string]int
 	// instance counts each app's boots, its Machine's instance.
 	instance map[string]int
+	// suspended apps have their Machine suspended: a deploy updates it
+	// without a boot, and a start boots it.
+	suspended map[string]bool
 	// quiet keeps the background from logging the index line at boot.
 	quiet bool
 	// indexFails makes the background's first boots log an index failure.
@@ -64,7 +67,7 @@ type fakeMachines struct {
 
 func newFakeMachines() *fakeMachines {
 	return &fakeMachines{apps: map[string]*fakeApp{}, logs: map[string][]machines.LogLine{}, now: time.Now,
-		failDelete: map[string]int{}, instance: map[string]int{}}
+		failDelete: map[string]int{}, instance: map[string]int{}, suspended: map[string]bool{}}
 }
 
 func (f *fakeMachines) record(call string) { f.calls = append(f.calls, call) }
@@ -290,7 +293,11 @@ func (f *fakeMachines) ListMachines(_ context.Context, app string) ([]machines.M
 	if n == 0 {
 		return nil, nil
 	}
-	return []machines.Machine{{ID: "m1", State: "started", InstanceID: fmt.Sprint("i", n), Version: "v1"}}, nil
+	state := "started"
+	if f.suspended[app] {
+		state = "suspended"
+	}
+	return []machines.Machine{{ID: "m1", State: state, InstanceID: fmt.Sprint("i", n), Version: "v1"}}, nil
 }
 
 // boot is a boot of the app's Machine: the background logs its setup and,
@@ -319,6 +326,7 @@ func (f *fakeMachines) StartMachine(_ context.Context, app, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("start " + app)
+	delete(f.suspended, app)
 	f.boot(app)
 	return nil
 }
@@ -429,8 +437,14 @@ func (f *fakeFly) Run(_ context.Context, root string, d fly.Deploy, token string
 		return "deployed, nothing changed", nil
 	}
 	f.m.mu.Lock()
+	defer f.m.mu.Unlock()
+	if f.m.suspended[d.App] {
+		// fly deploy updates a suspended Machine and leaves it suspended:
+		// a new instance that does not boot.
+		f.m.instance[d.App]++
+		return "deployed", nil
+	}
 	f.m.boot(d.App)
-	f.m.mu.Unlock()
 	return "deployed", nil
 }
 
