@@ -109,6 +109,11 @@ type BuildResult struct {
 //  1. Create the persistence-layer record, named after the revision.
 //  2. Wait for its CloudNativePG and Valkey; create the three layer apps'
 //     records and wait for them.
+//     A rebuild of a ready layer with no previews closes it to joins
+//     until step 6: machines-api keeps the background of a layer the
+//     client has not marked ready running, so its setup is not cut by the
+//     idle suspend, and no preview joins a layer half rebuilt. A build
+//     that fails opens it again.
 //  3. Find the fork's images for the commit, waiting while they build.
 //  4. fly deploy the three apps from the fork at the commit: RustFS,
 //     OpenSearch, then the background.
@@ -118,13 +123,13 @@ type BuildResult struct {
 //  6. Mark the layer ready, so fly kinds show onyx-preview lists it.
 //  7. Start the layer's watch, which retires it once a newer layer is
 //     ready and its last preview is gone.
-func BuildLayer(ctx workflow.Context, in BuildInput) (BuildResult, error) {
+func BuildLayer(ctx workflow.Context, in BuildInput) (out BuildResult, err error) {
 	if err := in.Validate(); err != nil {
 		return BuildResult{}, temporal.NewNonRetryableApplicationError(err.Error(), "InvalidInput", nil)
 	}
 	log := workflow.GetLogger(ctx)
 	layer := in.Layer()
-	out := BuildResult{Layer: layer}
+	out = BuildResult{Layer: layer}
 
 	// The commit must be on a protected holos-* branch of the fork, whose
 	// images its workflow builds; checked before anything is made.
@@ -157,6 +162,27 @@ func BuildLayer(ctx workflow.Context, in BuildInput) (BuildResult, error) {
 		if err := workflow.ExecuteActivity(polling(ctx, 10*time.Second, recordWait), a.CheckRecordReady, app).Get(ctx, nil); err != nil {
 			return out, fmt.Errorf("wait for the layer app %s: %w", app, err)
 		}
+	}
+	// A rebuild of a ready layer with no previews: closed to joins while
+	// it builds, and opened again if the build fails.
+	var ls LayerSet
+	if err := workflow.ExecuteActivity(quick(ctx), a.GetLayer, layer).Get(ctx, &ls); err != nil {
+		return out, fmt.Errorf("read the layer %s: %w", layer, err)
+	}
+	if ls.Ready && len(ls.Members) == 0 {
+		if err := workflow.ExecuteActivity(quick(ctx), a.SetReady, SetReadyInput{Layer: layer, Ready: false}).Get(ctx, nil); err != nil {
+			return out, fmt.Errorf("close %s to joins for its rebuild: %w", layer, err)
+		}
+		log.Info("closed the layer to joins for its rebuild", "layer", layer)
+		defer func() {
+			if err == nil {
+				return
+			}
+			dctx, _ := workflow.NewDisconnectedContext(ctx)
+			if rerr := workflow.ExecuteActivity(quick(dctx), a.SetReady, SetReadyInput{Layer: layer, Ready: true}).Get(dctx, nil); rerr != nil {
+				log.Error("open the layer to joins again after a failed rebuild", "layer", layer, "error", rerr)
+			}
+		}()
 	}
 	// 3.
 	if err := workflow.ExecuteActivity(polling(ctx, time.Minute, imageWait), a.ResolveImages, in.Commit).Get(ctx, &out.Images); err != nil {

@@ -71,8 +71,14 @@ done.
    a deploy that left it stopped or suspended: fly deploy updates such a
    Machine without starting it, and machines-api suspends a ready layer's
    background while it has no previews, so a rebuild of that layer would
-   otherwise never run its setup. Once started, the background runs for
-   machines-api's idle window, 5 minutes, before it is suspended again.
+   otherwise never run its setup. A rebuild of a ready layer with no
+   previews also closes the layer to joins (`PUT /v1/apps/<layer>/set/ready`
+   with false) before it deploys, and opens it again at step 6, or when the
+   build fails: machines-api keeps the background of a layer the client
+   has not marked ready running, so a setup that waits minutes for a
+   cold OpenSearch is not suspended after machines-api's 5 minute idle
+   window, and no preview joins a layer half rebuilt. A layer with
+   previews stays open, since they keep its background running.
 5. Wait for the background's log lines: its setup (`alembic upgrade head`,
    `setup_onyx`, the bucket), the Anthropic provider with the placeholder
    key, the holos.run web connector, and the first index. A line matches
