@@ -175,6 +175,27 @@ func (s *layerSuite) TestBuildStartsASuspendedBackground() {
 	s.Equal([]string{"start " + bg}, s.m.callsLike("start "))
 	s.Empty(s.m.callsLike("stop "))
 	s.False(s.m.suspended[bg])
+	// Closed to joins while it rebuilt, so machines-api kept the
+	// background running, then opened again.
+	s.Equal([]string{"ready onyx-layer-6fb7 false", "ready onyx-layer-6fb7 true"}, s.m.callsLike("ready "))
+}
+
+func (s *layerSuite) TestFailedRebuildOpensTheLayerAgain() {
+	s.builtLayer("onyx-layer-6fb7", time.Now().Add(-time.Hour))
+	s.m.indexFails = 2
+	s.env.ExecuteWorkflow(BuildLayerName, BuildInput{Schema: schema, Commit: commit})
+	s.Error(s.env.GetWorkflowError())
+	s.Equal([]string{"ready onyx-layer-6fb7 false", "ready onyx-layer-6fb7 true"}, s.m.callsLike("ready "))
+	s.NotNil(s.m.apps["onyx-layer-6fb7"].readyAt)
+}
+
+func (s *layerSuite) TestRebuildWithPreviewsLeavesTheLayerOpen() {
+	s.expectWatch("onyx-layer-6fb7")
+	s.builtLayer("onyx-layer-6fb7", time.Now().Add(-time.Hour))
+	s.m.addPerson("pe-one", "onyx-layer-6fb7")
+	s.env.ExecuteWorkflow(BuildLayerName, BuildInput{Schema: schema, Commit: commit})
+	s.NoError(s.env.GetWorkflowError())
+	// Its previews keep the background running: the layer stays open.
 	s.Equal([]string{"ready onyx-layer-6fb7 true"}, s.m.callsLike("ready "))
 }
 
