@@ -161,6 +161,23 @@ func (s *layerSuite) TestBuildRestartsTheBackgroundForALostIndexLine() {
 	s.Equal([]string{"ready onyx-layer-6fb7 true"}, s.m.callsLike("ready "))
 }
 
+func (s *layerSuite) TestBuildStartsASuspendedBackground() {
+	s.expectWatch("onyx-layer-6fb7")
+	// A rebuild of a ready layer with no previews: machines-api has
+	// suspended its background, and the deploy of a new image leaves it so.
+	s.builtLayer("onyx-layer-6fb7", time.Now().Add(-time.Hour))
+	bg := AppName("onyx-layer-6fb7", Background)
+	s.m.instance[bg] = 1
+	s.m.suspended[bg] = true
+	s.env.ExecuteWorkflow(BuildLayerName, BuildInput{Schema: schema, Commit: commit})
+	s.NoError(s.env.GetWorkflowError())
+	// The suspended Machine is started, not stopped first, and boots.
+	s.Equal([]string{"start " + bg}, s.m.callsLike("start "))
+	s.Empty(s.m.callsLike("stop "))
+	s.False(s.m.suspended[bg])
+	s.Equal([]string{"ready onyx-layer-6fb7 true"}, s.m.callsLike("ready "))
+}
+
 func (s *layerSuite) TestBuildRefusesBadInput() {
 	s.env.ExecuteWorkflow(BuildLayerName, BuildInput{Schema: "head", Commit: commit})
 	err := s.env.GetWorkflowError()

@@ -67,7 +67,12 @@ done.
    commit, RustFS, OpenSearch, then the background. A deploy refused while
    machines-api copies an image is retried. A deploy that left the
    background's Machine as it was, as when a build runs again with the same
-   image, is followed by a restart, so its setup runs and logs again.
+   image, is followed by a restart, so its setup runs and logs again. So is
+   a deploy that left it stopped or suspended: fly deploy updates such a
+   Machine without starting it, and machines-api suspends a ready layer's
+   background while it has no previews, so a rebuild of that layer would
+   otherwise never run its setup. Once started, the background runs for
+   machines-api's idle window, 5 minutes, before it is suspended again.
 5. Wait for the background's log lines: its setup (`alembic upgrade head`,
    `setup_onyx`, the bucket), the Anthropic provider with the placeholder
    key, the holos.run web connector, and the first index. A line matches
