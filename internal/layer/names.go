@@ -67,10 +67,10 @@ var (
 	nameRE     = regexp.MustCompile(`^[a-z][a-z0-9-]{2,28}[a-z0-9]$`)
 )
 
-// Name is the layer's name for an alembic revision, onyx-layer-<first four
-// hex digits>, as the persistence-layer proof named onyx-layer-6fb7 for
-// 6fb778103ec0.
-func Name(schema string) string { return "onyx-layer-" + schema[:4] }
+// Name is the layer's name for an alembic revision, onyx-<first four hex
+// digits>, such as onyx-6fb7 for 6fb778103ec0. It is also the prefix of the
+// names of the layer's apps, which fly apps list shows.
+func Name(schema string) string { return "onyx-" + schema[:4] }
 
 // AppName is the name of the layer's app with suffix.
 func AppName(layer, suffix string) string { return layer + "-" + suffix }

@@ -48,21 +48,21 @@ func TestBuildLayer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.opts.ID != "build-onyx-layer-6fb7" || f.opts.TaskQueue != layer.TaskQueue || f.wf != layer.BuildLayerName {
+	if f.opts.ID != "build-onyx-6fb7" || f.opts.TaskQueue != layer.TaskQueue || f.wf != layer.BuildLayerName {
 		t.Fatalf("started %+v %v", f.opts, f.wf)
 	}
 	if f.opts.WorkflowIDConflictPolicy != enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING {
 		t.Fatal("a second start must attach to the running build")
 	}
 	in := f.args[0].(layer.BuildInput)
-	if in.Schema != "6fb778103ec0" || in.Layer() != "onyx-layer-6fb7" {
+	if in.Schema != "6fb778103ec0" || in.Layer() != "onyx-6fb7" {
 		t.Fatalf("input %+v", in)
 	}
 	// The poll reads the commit of a failed build from its memo.
 	if f.opts.Memo[layer.MemoCommit] != strings.Repeat("a", 40) || f.opts.Memo[layer.MemoSchema] != "6fb778103ec0" {
 		t.Fatalf("memo %v", f.opts.Memo)
 	}
-	if !strings.Contains(out.String(), "build-onyx-layer-6fb7 run run-1") {
+	if !strings.Contains(out.String(), "build-onyx-6fb7 run run-1") {
 		t.Fatalf("output %q", out.String())
 	}
 }
@@ -77,15 +77,15 @@ func TestBuildLayerRefusesBadInput(t *testing.T) {
 
 func TestRetireLayer(t *testing.T) {
 	for _, args := range [][]string{
-		{"retire-layer", "onyx-layer-6fb7"},
-		{"retire-layer", "onyx-layer-6fb7", "--wait"},
-		{"retire-layer", "--wait", "onyx-layer-6fb7"},
+		{"retire-layer", "onyx-6fb7"},
+		{"retire-layer", "onyx-6fb7", "--wait"},
+		{"retire-layer", "--wait", "onyx-6fb7"},
 	} {
 		f := withFake(t)
 		if err := run(context.Background(), args, &bytes.Buffer{}); err != nil {
 			t.Fatalf("%v: %v", args, err)
 		}
-		if f.opts.ID != "retire-onyx-layer-6fb7" || f.wf != layer.RetireLayerName || f.args[0].(layer.RetireInput).Layer != "onyx-layer-6fb7" {
+		if f.opts.ID != "retire-onyx-6fb7" || f.wf != layer.RetireLayerName || f.args[0].(layer.RetireInput).Layer != "onyx-6fb7" {
 			t.Fatalf("%v: started %+v %v %v", args, f.opts, f.wf, f.args)
 		}
 	}

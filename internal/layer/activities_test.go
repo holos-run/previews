@@ -164,11 +164,11 @@ func TestTemporaryRefusalIsRetryable(t *testing.T) {
 		}
 	}
 	// A newer layer, not ready, so the newest check reads it too.
-	m.apps["onyx-layer-0000"] = &fakeApp{kind: KindLayer, client: true, created: t0.Add(time.Minute)}
+	m.apps["onyx-0000"] = &fakeApp{kind: KindLayer, client: true, created: t0.Add(time.Minute)}
 	// GetLayerStatus reads the layer's set, then its own set again (once
 	// taken for a layer gone, which ended the watch), then the client's
 	// apps, then each other app's set. Each refused in turn.
-	for skip, call := range []string{"set " + layer, "set " + layer, "list", "set onyx-layer-0000"} {
+	for skip, call := range []string{"set " + layer, "set " + layer, "list", "set onyx-0000"} {
 		m.later, m.laterAfter, m.calls = 1, skip, nil
 		v, err := env.ExecuteActivity(acts.GetLayerStatus, layer)
 		what := fmt.Sprintf("GetLayerStatus with call %d (%s) refused", skip+1, call)

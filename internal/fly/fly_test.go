@@ -104,10 +104,10 @@ func TestSourceRefusesEscapingSymlink(t *testing.T) {
 }
 
 func TestDeployArgs(t *testing.T) {
-	d := Deploy{App: "onyx-layer-6fb7-background", Dir: "backend", Config: "../deployment/fly/fly.layer-background.toml",
+	d := Deploy{App: "onyx-6fb7-background", Dir: "backend", Config: "../deployment/fly/fly.layer-background.toml",
 		Image: "ghcr.io/holos-run/onyx-backend:sha-x@sha256:y", Env: map[string]string{"B": "2", "A": "1"}}
 	got := d.Args()
-	want := []string{"deploy", "--app", "onyx-layer-6fb7-background", "--ha=false", "--image", "ghcr.io/holos-run/onyx-backend:sha-x@sha256:y",
+	want := []string{"deploy", "--app", "onyx-6fb7-background", "--ha=false", "--image", "ghcr.io/holos-run/onyx-backend:sha-x@sha256:y",
 		"--now", "--wait-timeout", "15m", "--config", "../deployment/fly/fly.layer-background.toml", "--env", "A=1", "--env", "B=2"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %q", got)
