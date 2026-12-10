@@ -368,7 +368,7 @@ type SetReadyInput struct {
 	Ready bool   `json:"ready"`
 }
 
-// SetReady marks the layer ready, so that fly kinds show onyx-preview
+// SetReady marks the layer ready, so that fly kinds show onyx-app
 // lists it and people may join it, or not, which closes it to joins.
 func (a *Activities) SetReady(ctx context.Context, in SetReadyInput) error {
 	_, err := a.Machines.SetReady(ctx, in.Layer, in.Ready)

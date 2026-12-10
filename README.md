@@ -2,14 +2,14 @@
 
 Temporal workflows that build and retire the **persistence layers** of Onyx
 preview environments on Holos. A layer is one Onyx schema revision's shared
-data: a `persistence-layer` record on marina (CloudNativePG and Valkey) and
-three apps of kind `layer-app` that join it, `<layer>-rustfs`,
+data: an `onyx-root` app on marina (CloudNativePG and Valkey) and
+three apps of kind `onyx-data` that join it, `<layer>-rustfs`,
 `<layer>-opensearch` and `<layer>-background`. Developers make previews that
 join a layer with fly itself:
 
 ```sh
-fly kinds show onyx-preview      # lists the ready layers
-fly launch --kind onyx-preview --root onyx-layer-6fb7
+fly kinds show onyx-app      # lists the ready layers
+fly launch --kind onyx-app --root onyx-layer-6fb7
 ```
 
 The workflows run in Temporal, not in CI, so they can be reused for stacks
@@ -53,9 +53,9 @@ done.
 0. Check the commit is on one of the fork's `holos-*` branches, which its
    ruleset protects and its images workflow builds (GitHub's compare API,
    anonymously), and refuse it otherwise.
-1. Create the `persistence-layer` record, with the parameter `schema`.
-2. Wait for its CloudNativePG and Valkey; create the three `layer-app`
-   records and wait for them.
+1. Create the layer, of kind `onyx-root`, with the parameter `schema`.
+2. Wait for its CloudNativePG and Valkey; create the three `onyx-data`
+   apps and wait for them.
 3. Find the fork's images for the commit, by digest:
    `onyx-layer-rustfs-nginx`, `onyx-layer-opensearch-nginx` and
    `onyx-backend`, tagged `sha-<commit>` on `ghcr.io/holos-run`.
@@ -87,7 +87,7 @@ done.
    the index failed ends the wait at once; the background is then restarted
    once, and a second failure fails the build.
 6. Mark the layer ready (`PUT /v1/apps/<layer>/set/ready`), so
-   `fly kinds show onyx-preview` lists it and people may join it.
+   `fly kinds show onyx-app` lists it and people may join it.
 7. Start the layer's watch, `watch-<layer>`.
 
 ### Why the worker never builds, migrates or calls Onyx

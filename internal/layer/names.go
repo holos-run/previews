@@ -2,10 +2,10 @@
 // layer (Preview_Environments, workflows-build-and-retire-a-persistence-
 // layer) and their activities.
 //
-// A persistence layer is one Onyx schema revision's shared data: a
-// persistence-layer record on marina (CloudNativePG and Valkey), and three
-// apps of kind layer-app that join it, <layer>-rustfs, <layer>-opensearch and
-// <layer>-background. Previews (kind onyx-preview) join a layer with fly
+// A persistence layer is one Onyx schema revision's shared data: an app of
+// kind onyx-root on marina (CloudNativePG and Valkey), and three apps of
+// kind onyx-data that join it, <layer>-rustfs, <layer>-opensearch and
+// <layer>-background. Previews (kind onyx-app) join a layer with fly
 // itself. Every call is made as the creator client previews-worker.
 package layer
 
@@ -17,10 +17,13 @@ import (
 // TaskQueue is the queue the worker polls.
 const TaskQueue = "previews"
 
-// The kinds the workflows create, from holos-run/distro.
+// The kinds the workflows create, by the AppKind names holos-run/distro
+// gives them, which machines-api takes at a create and answers in an app's
+// set. A layer whose kind has another name is not a layer to the workflows,
+// so a rename there and here goes out together.
 const (
-	KindLayer    = "persistence-layer"
-	KindLayerApp = "layer-app"
+	KindLayer    = "onyx-root"
+	KindLayerApp = "onyx-data"
 )
 
 // LayerApp is one of a layer's own apps: its name's suffix, and how fly

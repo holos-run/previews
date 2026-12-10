@@ -37,10 +37,10 @@ func TestClientCalls(t *testing.T) {
 		_, _ = w.Write([]byte(`{"error":"App onyx-layer-6fb7 has 1 members in its set (pe-1); destroy them first."}`))
 	})
 	mux.HandleFunc("GET /v1/apps/onyx-layer-6fb7/set", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"name":"onyx-layer-6fb7","kind":"persistence-layer","root":"","ready":true,
+		_, _ = w.Write([]byte(`{"name":"onyx-layer-6fb7","kind":"onyx-root","root":"","ready":true,
 			"ready_at":"2026-12-05T13:36:36Z","created_at":"2026-12-05T13:36:00Z","record_state":"ACTIVE","record_ready":true,
-			"members":[{"name":"onyx-layer-6fb7-rustfs","kind":"layer-app","serves":true,"creator_client":true,"record_ready":true},
-			{"name":"pe-1","kind":"onyx-preview","serves":false,"creator_client":false,"record_ready":true}]}`))
+			"members":[{"name":"onyx-layer-6fb7-rustfs","kind":"onyx-data","serves":true,"creator_client":true,"record_ready":true},
+			{"name":"pe-1","kind":"onyx-app","serves":false,"creator_client":false,"record_ready":true}]}`))
 	})
 	mux.HandleFunc("PUT /v1/apps/onyx-layer-6fb7/set/ready", func(w http.ResponseWriter, r *http.Request) {
 		var b map[string]bool
@@ -55,10 +55,10 @@ func TestClientCalls(t *testing.T) {
 	c := &Client{BaseURL: srv.URL, Org: "marina", Tokens: staticToken("tok")}
 	ctx := context.Background()
 
-	if err := c.CreateApp(ctx, CreateApp{Name: "onyx-layer-6fb7", Kind: "persistence-layer", Params: map[string]string{"schema": "6fb778103ec0"}}); err != nil {
+	if err := c.CreateApp(ctx, CreateApp{Name: "onyx-layer-6fb7", Kind: "onyx-root", Params: map[string]string{"schema": "6fb778103ec0"}}); err != nil {
 		t.Fatal(err)
 	}
-	if created.Org != "marina" || created.Holos == nil || created.Holos.Kind != "persistence-layer" || created.Holos.Params["schema"] != "6fb778103ec0" {
+	if created.Org != "marina" || created.Holos == nil || created.Holos.Kind != "onyx-root" || created.Holos.Params["schema"] != "6fb778103ec0" {
 		t.Fatalf("create body %+v", created)
 	}
 	if _, err := c.GetApp(ctx, "gone"); !IsNotFound(err) {
