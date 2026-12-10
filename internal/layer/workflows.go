@@ -106,7 +106,7 @@ type BuildResult struct {
 // failed, and each is idempotent, so the workflow started again for the
 // same layer goes through the steps that are done.
 //
-//  1. Create the persistence-layer record, named after the revision.
+//  1. Create the onyx-root app, the layer, named after the revision.
 //  2. Wait for its CloudNativePG and Valkey; create the three layer apps'
 //     records and wait for them.
 //     A rebuild of a ready layer with no previews closes it to joins
@@ -120,7 +120,7 @@ type BuildResult struct {
 //  5. Wait for the background's lines: its setup (alembic upgrade head,
 //     setup_onyx and the bucket), the Anthropic provider with the
 //     placeholder key, the holos.run web connector, then the first index.
-//  6. Mark the layer ready, so fly kinds show onyx-preview lists it.
+//  6. Mark the layer ready, so fly kinds show onyx-app lists it.
 //  7. Start the layer's watch, which retires it once a newer layer is
 //     ready and its last preview is gone.
 func BuildLayer(ctx workflow.Context, in BuildInput) (out BuildResult, err error) {

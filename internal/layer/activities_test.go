@@ -59,7 +59,7 @@ func TestDestroyRefusalIsRetryableAndCreateRefusalIsNot(t *testing.T) {
 	env := ts.NewTestActivityEnvironment()
 	m := newFakeMachines()
 	m.apps["l"] = &fakeApp{kind: KindLayer, client: true}
-	m.apps["pe"] = &fakeApp{kind: "onyx-preview", root: "l"}
+	m.apps["pe"] = &fakeApp{kind: "onyx-app", root: "l"}
 	acts := &Activities{Machines: m}
 	env.RegisterActivity(acts)
 	_, err := env.ExecuteActivity(acts.DestroyApp, "l")
@@ -67,7 +67,7 @@ func TestDestroyRefusalIsRetryableAndCreateRefusalIsNot(t *testing.T) {
 	if !errors.As(err, &ae) || ae.Type() != ErrRefused || ae.NonRetryable() {
 		t.Fatalf("destroy refusal: %v", err)
 	}
-	m.refuseCreate = "Kind layer-app is not created by the client previews-worker."
+	m.refuseCreate = "Kind onyx-data is not created by the client previews-worker."
 	_, err = env.ExecuteActivity(acts.CreateApp, machines.CreateApp{Name: "x"})
 	if !errors.As(err, &ae) || !ae.NonRetryable() {
 		t.Fatalf("create refusal: %v", err)
@@ -211,7 +211,7 @@ func TestTemporaryRefusalIsRetryable(t *testing.T) {
 		t.Fatalf("status %+v", st)
 	}
 	// A lasting refusal still fails at once.
-	m.refuseCreate = "Kind persistence-layer is not created by the client previews-worker."
+	m.refuseCreate = "Kind onyx-root is not created by the client previews-worker."
 	_, err = env.ExecuteActivity(acts.CreateApp, machines.CreateApp{Name: "x"})
 	var ae *temporal.ApplicationError
 	if !errors.As(err, &ae) || ae.Type() != ErrRefused || !ae.NonRetryable() {

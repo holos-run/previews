@@ -114,7 +114,7 @@ func (f *fakeMachines) members(root string) []machines.Member {
 func (f *fakeMachines) addPerson(name, root string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.apps[name] = &fakeApp{kind: "onyx-preview", root: root, created: f.now()}
+	f.apps[name] = &fakeApp{kind: "onyx-app", root: root, created: f.now()}
 }
 
 func (f *fakeMachines) remove(name string) {

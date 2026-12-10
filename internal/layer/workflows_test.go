@@ -208,7 +208,7 @@ func (s *layerSuite) TestBuildRefusesBadInput() {
 }
 
 func (s *layerSuite) TestBuildStopsOnARefusal() {
-	s.m.refuseCreate = "Kind persistence-layer is not created by the client previews-worker."
+	s.m.refuseCreate = "Kind onyx-root is not created by the client previews-worker."
 	s.env.ExecuteWorkflow(BuildLayerName, BuildInput{Schema: schema, Commit: commit})
 	err := s.env.GetWorkflowError()
 	s.Error(err)
