@@ -9,7 +9,7 @@ join a layer with fly itself:
 
 ```sh
 fly kinds show onyx-app      # lists the ready layers
-fly launch --kind onyx-app --root onyx-layer-6fb7
+fly launch --kind onyx-app --root onyx-6fb7
 ```
 
 The workflows run in Temporal, not in CI, so they can be reused for stacks
@@ -43,7 +43,7 @@ go run ./cmd/previews build-layer --schema 6fb778103ec0 --commit <fork sha> --wa
 `--schema` is the alembic revision at the head of the fork's
 `backend/alembic/versions/` at `--commit`, a commit of holos-run/onyx-foss
 whose images the fork's "Holos images" workflow has built (or is building:
-the build waits). The layer is named `onyx-layer-<first four hex digits>`
+the build waits). The layer is named `onyx-<first four hex digits>`
 unless `--name` says otherwise. Starting the same build again attaches to the
 running one; starting it after a failure goes through the steps already
 done.
@@ -131,7 +131,7 @@ was down are not run in a burst. Each poll:
    commit while the worker runs. More than one head, or a head that is not
    12 hex digits, fails the poll and builds nothing; so does GitHub's rate
    limit, primary or secondary, until the next poll.
-3. Reads the layer `onyx-layer-<first four>`. A layer of that name that
+3. Reads the layer `onyx-<first four>`. A layer of that name that
    exists with another `schema` fails the poll, loudly
    (`LayerOfAnotherSchema`): machines-api serves no app's parameters, so
    the poll asks for the layer's create again, which machines-api answers
@@ -176,7 +176,7 @@ current again, or a person pauses the Schedule
 ## Retire a layer
 
 ```sh
-go run ./cmd/previews retire-layer onyx-layer-6fb7 --wait
+go run ./cmd/previews retire-layer onyx-6fb7 --wait
 ```
 
 `RetireLayer` refuses a layer that previews still use, naming them, and

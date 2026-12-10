@@ -85,12 +85,12 @@ func TestMirrorCopiesTheAmd64ImageIntoTheAppRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := &Mirror{Front: dstHost, FrontTransport: http.DefaultTransport}
-	got, digest, err := m.Copy(context.Background(), "onyx-layer-6fb7-background", srcHost+"/holos-run/onyx-backend:sha-abc", "tok", nil)
+	got, digest, err := m.Copy(context.Background(), "onyx-6fb7-background", srcHost+"/holos-run/onyx-backend:sha-abc", "tok", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want, _ := img.Digest()
-	if got != dstHost+"/onyx-layer-6fb7-background:sha-abc" || digest != want.String() || !sawAuth.Load() {
+	if got != dstHost+"/onyx-6fb7-background:sha-abc" || digest != want.String() || !sawAuth.Load() {
 		t.Fatalf("got %s %s auth %v", got, digest, sawAuth.Load())
 	}
 	ref, _ := name.ParseReference(got)

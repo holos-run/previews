@@ -167,38 +167,38 @@ func (s *pollSuite) TestNewHeadWithNoLayerStartsABuild() {
 	s.expectBuild()
 	res := s.poll()
 	s.True(res.Started)
-	s.Equal("onyx-layer-6fb7", res.Layer)
+	s.Equal("onyx-6fb7", res.Layer)
 	s.Equal(Head{Branch: "holos-2026-12-04", Commit: commit, Schema: schema}, res.Head)
 	s.Equal("it has no layer", res.Reason)
 }
 
 func (s *pollSuite) TestReadyLayerNeedsNothing() {
-	s.readyLayer("onyx-layer-6fb7")
+	s.readyLayer("onyx-6fb7")
 	// No watch runs for it in the test's Temporal, so the poll starts one.
-	s.env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: "onyx-layer-6fb7"}).Return(nil).Once()
+	s.env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: "onyx-6fb7"}).Return(nil).Once()
 	res := s.poll()
 	s.False(res.Started)
 	s.Equal("it is ready", res.Reason)
 }
 
 func (s *pollSuite) TestRunningBuildIsLeftAlone() {
-	s.tmp.put(BuildWorkflowID("onyx-layer-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, time.Time{}, commit)
+	s.tmp.put(BuildWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, time.Time{}, commit)
 	res := s.poll()
 	s.False(res.Started)
 	s.Equal("its build is running", res.Reason)
 }
 
 func (s *pollSuite) TestRunningRetireIsLeftAlone() {
-	s.readyLayer("onyx-layer-6fb7")
-	s.m.apps["onyx-layer-6fb7"].readyAt = nil
-	s.tmp.put(RetireWorkflowID("onyx-layer-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, time.Time{}, "")
+	s.readyLayer("onyx-6fb7")
+	s.m.apps["onyx-6fb7"].readyAt = nil
+	s.tmp.put(RetireWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, time.Time{}, "")
 	res := s.poll()
 	s.False(res.Started)
 	s.Equal("its retire is running", res.Reason)
 }
 
 func (s *pollSuite) TestStoppedBuildIsLeftStopped() {
-	s.tmp.put(BuildWorkflowID("onyx-layer-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, s.now.Add(-48*time.Hour), commit)
+	s.tmp.put(BuildWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, s.now.Add(-48*time.Hour), commit)
 	res := s.poll()
 	s.False(res.Started)
 	s.Equal("its last build was stopped by a person", res.Reason)
@@ -206,36 +206,36 @@ func (s *pollSuite) TestStoppedBuildIsLeftStopped() {
 
 func (s *pollSuite) TestStoppedBuildOfAnOlderCommitIsStartedForTheNewOne() {
 	s.expectBuild()
-	s.tmp.put(BuildWorkflowID("onyx-layer-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED, s.now.Add(-time.Minute), offBranch)
+	s.tmp.put(BuildWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED, s.now.Add(-time.Minute), offBranch)
 	res := s.poll()
 	s.True(res.Started)
 }
 
 func (s *pollSuite) TestALayerOfAnotherSchemaIsRefused() {
-	s.readyLayer("onyx-layer-6fb7")
-	s.m.apps["onyx-layer-6fb7"].params = map[string]string{"schema": "6fb7aaaaaaaa"}
-	s.env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: "onyx-layer-6fb7"}).Return(nil).Once()
+	s.readyLayer("onyx-6fb7")
+	s.m.apps["onyx-6fb7"].params = map[string]string{"schema": "6fb7aaaaaaaa"}
+	s.env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: "onyx-6fb7"}).Return(nil).Once()
 	s.env.ExecuteWorkflow(PollSchemaName, PollInput{})
 	err := s.env.GetWorkflowError()
 	s.Error(err)
 	s.Contains(err.Error(), "is not the layer of schema "+schema)
 	s.Contains(err.Error(), ErrLayerSchema)
 	// The repeat create changed nothing.
-	s.Equal(map[string]string{"schema": "6fb7aaaaaaaa"}, s.m.apps["onyx-layer-6fb7"].params)
+	s.Equal(map[string]string{"schema": "6fb7aaaaaaaa"}, s.m.apps["onyx-6fb7"].params)
 }
 
 func (s *pollSuite) TestABuildStartedByHandMeanwhileIsKept() {
 	// The poll itself runs under the build's ID here, so its start of the
 	// build meets a running workflow, as it would a build started by hand
 	// between its read and its start.
-	s.env.SetStartWorkflowOptions(client.StartWorkflowOptions{ID: BuildWorkflowID("onyx-layer-6fb7")})
+	s.env.SetStartWorkflowOptions(client.StartWorkflowOptions{ID: BuildWorkflowID("onyx-6fb7")})
 	res := s.poll()
 	s.False(res.Started)
 	s.Equal("its build was started by someone else", res.Reason)
 }
 
 func (s *pollSuite) TestFailedBuildIsNotHammered() {
-	s.tmp.put(BuildWorkflowID("onyx-layer-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, s.now.Add(-time.Hour), commit)
+	s.tmp.put(BuildWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, s.now.Add(-time.Hour), commit)
 	res := s.poll()
 	s.False(res.Started)
 	s.Contains(res.Reason, "its last build failed; started again after 2026-12-06T17:00:00Z")
@@ -243,7 +243,7 @@ func (s *pollSuite) TestFailedBuildIsNotHammered() {
 
 func (s *pollSuite) TestFailedBuildIsStartedAgainAfterTheBackoff() {
 	s.expectBuild()
-	s.tmp.put(BuildWorkflowID("onyx-layer-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, s.now.Add(-7*time.Hour), commit)
+	s.tmp.put(BuildWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, s.now.Add(-7*time.Hour), commit)
 	res := s.poll()
 	s.True(res.Started)
 	s.Equal("its last build failed more than 6h0m0s ago", res.Reason)
@@ -253,7 +253,7 @@ func (s *pollSuite) TestFailedBuildWithNoCommitInItsMemoIsStartedAgain() {
 	// A build started by hand without the memo failed a minute ago: the
 	// poll cannot tell it was for the head, so it starts the head's build.
 	s.expectBuild()
-	s.tmp.put(BuildWorkflowID("onyx-layer-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, s.now.Add(-time.Minute), "")
+	s.tmp.put(BuildWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, s.now.Add(-time.Minute), "")
 	res := s.poll()
 	s.True(res.Started)
 	s.Equal("its last build failed for a commit not in its memo", res.Reason)
@@ -261,14 +261,14 @@ func (s *pollSuite) TestFailedBuildWithNoCommitInItsMemoIsStartedAgain() {
 
 func (s *pollSuite) TestFailedBuildIsStartedAgainForANewCommit() {
 	s.expectBuild()
-	s.tmp.put(BuildWorkflowID("onyx-layer-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, s.now.Add(-time.Minute), offBranch)
+	s.tmp.put(BuildWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, s.now.Add(-time.Minute), offBranch)
 	res := s.poll()
 	s.True(res.Started)
 }
 
 func (s *pollSuite) TestRetiredLayerThatIsTheHeadAgainIsRebuilt() {
 	s.expectBuild()
-	s.tmp.put(BuildWorkflowID("onyx-layer-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, s.now.Add(-48*time.Hour), commit)
+	s.tmp.put(BuildWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, s.now.Add(-48*time.Hour), commit)
 	res := s.poll()
 	s.True(res.Started)
 	s.Equal("it was retired since its build", res.Reason)
@@ -312,14 +312,14 @@ func (s *pollSuite) TestRateLimitEndsThePoll() {
 }
 
 func (s *pollSuite) TestEachReadyLayerGetsItsWatch() {
-	s.readyLayer("onyx-layer-1111")
-	s.readyLayer("onyx-layer-6fb7")
-	s.m.apps["onyx-layer-2222"] = &fakeApp{kind: KindLayer, client: true, created: s.now} // being built
-	s.m.apps["onyx-layer-1111-rustfs"] = &fakeApp{kind: KindLayerApp, root: "onyx-layer-1111", client: true}
-	s.env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: "onyx-layer-1111"}).Return(nil).Once()
-	s.env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: "onyx-layer-6fb7"}).Return(nil).Once()
+	s.readyLayer("onyx-1111")
+	s.readyLayer("onyx-6fb7")
+	s.m.apps["onyx-2222"] = &fakeApp{kind: KindLayer, client: true, created: s.now} // being built
+	s.m.apps["onyx-1111-rustfs"] = &fakeApp{kind: KindLayerApp, root: "onyx-1111", client: true}
+	s.env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: "onyx-1111"}).Return(nil).Once()
+	s.env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: "onyx-6fb7"}).Return(nil).Once()
 	res := s.poll()
-	s.Equal([]string{"onyx-layer-1111", "onyx-layer-6fb7"}, res.Watches)
+	s.Equal([]string{"onyx-1111", "onyx-6fb7"}, res.Watches)
 	s.False(res.Started)
 }
 
@@ -475,10 +475,10 @@ func TestDescribeLayerWorkflowsReadsTheMemo(t *testing.T) {
 	env := ts.NewTestActivityEnvironment()
 	tmp := &fakeTemporal{}
 	closed := time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC)
-	tmp.put(BuildWorkflowID("onyx-layer-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, closed, commit)
+	tmp.put(BuildWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, closed, commit)
 	acts := &Activities{Temporal: tmp}
 	env.RegisterActivity(acts)
-	v, err := env.ExecuteActivity(acts.DescribeLayerWorkflows, "onyx-layer-6fb7")
+	v, err := env.ExecuteActivity(acts.DescribeLayerWorkflows, "onyx-6fb7")
 	if err != nil {
 		t.Fatal(err)
 	}

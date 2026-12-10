@@ -95,7 +95,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		var in layer.BuildInput
 		fs.StringVar(&in.Schema, "schema", "", "the alembic revision the layer holds, 12 hex digits")
 		fs.StringVar(&in.Commit, "commit", "", "the fork's full commit SHA to deploy")
-		fs.StringVar(&in.Name, "name", "", "the layer's name (default onyx-layer-<first 4 of the revision>)")
+		fs.StringVar(&in.Name, "name", "", "the layer's name (default onyx-<first 4 of the revision>)")
 		wait := fs.Bool("wait", false, "wait for the build and print its result")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
