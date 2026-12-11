@@ -26,9 +26,10 @@ import (
 type Source struct {
 	// Repository is owner/name, holos-run/onyx-foss.
 	Repository string
-	// BranchPrefix names the branches a deployed commit must be on, holos-:
-	// the fork's ruleset protects them and requires signed commits, and its
-	// images workflow builds only them.
+	// BranchPrefix names the branches a deployed commit must be on, holos-,
+	// with the branch it names without its trailing hyphen, holos, the
+	// fork's default branch: the fork's ruleset protects them and requires
+	// signed commits, and its images workflow builds only them.
 	BranchPrefix string
 	// Dir holds one directory per commit.
 	Dir  string
@@ -49,6 +50,14 @@ var commitRE = regexp.MustCompile(`^[0-9a-f]{40}$`)
 // ErrNotOnBranch is a commit that is on none of the fork's protected
 // branches.
 var ErrNotOnBranch = errors.New("not on a protected branch")
+
+// protected reports whether a branch is one of the fork's protected
+// branches: the default branch named by the prefix without its trailing
+// hyphen, holos, or one that starts with the prefix, holos-*, as the fork's
+// ruleset names them.
+func protected(name, prefix string) bool {
+	return name == strings.TrimSuffix(prefix, "-") || strings.HasPrefix(name, prefix)
+}
 
 // wanted reports whether a path in the fork, relative to its root, is one
 // the deploys read: the deploy files, and backend's compose files and
@@ -97,7 +106,7 @@ func (s *Source) getJSON(ctx context.Context, u string, out any) (int, error) {
 // Verify returns the protected branch the commit is on, or an error
 // wrapping ErrNotOnBranch: a commit the fork's ruleset never saw, such as
 // one pushed only to a fork of the fork, is refused. It asks GitHub's API
-// anonymously, comparing each holos-* branch with the commit.
+// anonymously, comparing holos and each holos-* branch with the commit.
 func (s *Source) Verify(ctx context.Context, commit string) (string, error) {
 	if !commitRE.MatchString(commit) {
 		return "", fmt.Errorf("%q is not a full commit SHA", commit)
@@ -117,7 +126,7 @@ func (s *Source) Verify(ctx context.Context, commit string) (string, error) {
 		return "", fmt.Errorf("listing %s's branches: GitHub answered %d", s.Repository, code)
 	}
 	for _, b := range branches {
-		if !strings.HasPrefix(b.Name, prefix) {
+		if !protected(b.Name, prefix) {
 			continue
 		}
 		var cmp struct {
@@ -140,7 +149,7 @@ func (s *Source) Verify(ctx context.Context, commit string) (string, error) {
 			return b.Name, nil
 		}
 	}
-	return "", fmt.Errorf("commit %s of %s: %w (%s*)", commit, s.Repository, ErrNotOnBranch, prefix)
+	return "", fmt.Errorf("commit %s of %s: %w (%s or %s*)", commit, s.Repository, ErrNotOnBranch, strings.TrimSuffix(prefix, "-"), prefix)
 }
 
 // Fetch returns the directory that holds the fork at commit, fetching it

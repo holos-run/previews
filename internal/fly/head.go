@@ -54,8 +54,8 @@ func (s *Source) getAPI(ctx context.Context, u string, out any) error {
 }
 
 // Tip returns the fork's default branch and the commit at its head. The
-// fork has no main: its default is the dated holos-* branch of its last
-// sync with upstream, which a sync moves. Two anonymous calls.
+// fork has no main: its default is holos, which carries the fork's commits
+// on upstream's. Two anonymous calls.
 func (s *Source) Tip(ctx context.Context) (branch, commit string, err error) {
 	var repo struct {
 		DefaultBranch string `json:"default_branch"`

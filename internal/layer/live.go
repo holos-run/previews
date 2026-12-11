@@ -41,7 +41,7 @@ type DeployLiveResult struct {
 // not. Each step is idempotent, so a second run for the same commit
 // changes nothing.
 //
-//  1. Check the commit is on one of the fork's holos-* branches.
+//  1. Check the commit is on the fork's holos or a holos-* branch.
 //  2. Refuse a layer that is not ready: no preview joins one either.
 //  3. Create the live app, of kind onyx-live, joined to the layer, and
 //     wait for its record.

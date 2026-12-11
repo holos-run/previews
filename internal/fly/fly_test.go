@@ -223,3 +223,37 @@ func TestSourceVerify(t *testing.T) {
 		t.Fatalf("want ErrNotOnBranch, got %v", err)
 	}
 }
+
+// The fork's default branch, holos, is protected as the holos-* branches
+// are; a branch that only starts with holos is not.
+func TestSourceVerifyDefaultBranch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/repos/holos-run/onyx-foss/branches":
+			_, _ = w.Write([]byte(`[{"name":"holos"},{"name":"holosx"},{"name":"main"}]`))
+		case r.URL.Path == "/repos/holos-run/onyx-foss/compare/holos..."+commit:
+			_, _ = w.Write([]byte(`{"status":"identical"}`))
+		case strings.Contains(r.URL.Path, "/compare/holosx") || strings.Contains(r.URL.Path, "/compare/main"):
+			t.Errorf("compared an unprotected branch: %s", r.URL.Path)
+			_, _ = w.Write([]byte(`{"status":"behind"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	s := &Source{Repository: "holos-run/onyx-foss", APIURL: srv.URL}
+	if b, err := s.Verify(context.Background(), commit); err != nil || b != "holos" {
+		t.Fatalf("got %q %v", b, err)
+	}
+}
+
+func TestProtected(t *testing.T) {
+	for name, want := range map[string]bool{
+		"holos": true, "holos-2026-12-04": true, "holos-": true,
+		"holosx": false, "main": false, "hol": false, "layer-workflow": false,
+	} {
+		if got := protected(name, "holos-"); got != want {
+			t.Errorf("protected(%q) = %v, want %v", name, got, want)
+		}
+	}
+}

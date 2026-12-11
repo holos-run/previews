@@ -25,7 +25,8 @@ const (
 	ErrHasMembers = "LayerHasMembers"
 	// ErrNotALayer is an app that is not a persistence layer.
 	ErrNotALayer = "NotALayer"
-	// ErrNotOnBranch is a commit on none of the fork's holos-* branches.
+	// ErrNotOnBranch is a commit on none of the fork's holos and holos-*
+	// branches.
 	ErrNotOnBranch = "CommitNotOnBranch"
 	// ErrSetupFailed is a line of the background saying a step failed.
 	ErrSetupFailed = "LayerSetupFailed"
@@ -188,8 +189,8 @@ func (a *Activities) ResolveImage(ctx context.Context, in ResolveImageInput) (st
 	return a.Images.Ref(in.Name, tag, d), nil
 }
 
-// VerifyCommit refuses a commit that is on none of the fork's holos-*
-// branches, which its ruleset protects and its images workflow builds, and
+// VerifyCommit refuses a commit that is on none of the fork's holos and
+// holos-* branches, which its ruleset protects and its images workflow builds, and
 // returns the branch it is on.
 func (a *Activities) VerifyCommit(ctx context.Context, commit string) (string, error) {
 	b, err := a.Source.Verify(ctx, commit)
