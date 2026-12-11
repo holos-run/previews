@@ -153,7 +153,7 @@ func (a *Activities) ListReadyLayers(ctx context.Context) ([]string, error) {
 		if err != nil {
 			return nil, classify(err)
 		}
-		if s.Kind == KindLayer && s.Root == "" && s.Ready {
+		if IsLayerKind(s.Kind) && s.Root == "" && s.Ready {
 			out = append(out, n)
 		}
 	}
@@ -174,14 +174,36 @@ func (a *Activities) CheckLayerSchema(ctx context.Context, in BuildInput) error 
 	if err != nil || !ls.Exists {
 		return err
 	}
-	err = a.Machines.CreateApp(ctx, machines.CreateApp{
-		Name: in.Layer(), Kind: KindLayer, Params: map[string]string{"schema": in.Schema},
-	})
+	create, err := a.repeatCreate(ctx, ls, in)
+	if err != nil {
+		return err
+	}
+	err = a.Machines.CreateApp(ctx, create)
 	if machines.IsRefused(err) {
 		return temporal.NewNonRetryableApplicationError(
 			fmt.Sprintf("layer %s is not the layer of schema %s: %v", in.Layer(), in.Schema, err), ErrLayerSchema, err)
 	}
 	return err
+}
+
+// repeatCreate is the create of the layer ls, which exists, for a schema:
+// of its own kind, and for a layer of KindLayer with the data services the
+// build made for it, as the build created it.
+func (a *Activities) repeatCreate(ctx context.Context, ls LayerSet, in BuildInput) (machines.CreateApp, error) {
+	create := machines.CreateApp{Name: in.Layer(), Kind: ls.Kind, Params: map[string]string{"schema": in.Schema}}
+	if ls.Kind == KindLayerV1 {
+		return create, nil
+	}
+	pg, err := a.findPostgres(ctx, in.Layer())
+	if err != nil {
+		return create, err
+	}
+	if pg == nil {
+		return create, fmt.Errorf("layer %s exists, but its managed Postgres %s is not found", in.Layer(), PostgresName(in.Layer()))
+	}
+	create.Params["postgres"] = pg.ID
+	create.Params["valkey"] = ValkeyName(in.Layer())
+	return create, nil
 }
 
 // WorkflowState is the latest run of a workflow ID, as the poll reads it.

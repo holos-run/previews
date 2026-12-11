@@ -173,7 +173,7 @@ func (s *pollSuite) poll() PollResult {
 // readyLayer is a layer a build left ready.
 func (s *pollSuite) readyLayer(name string) {
 	t := s.now.Add(-time.Hour)
-	s.m.apps[name] = &fakeApp{kind: KindLayer, client: true, created: t, readyAt: &t, params: map[string]string{"schema": schema}}
+	s.m.apps[name] = &fakeApp{kind: KindLayer, client: true, created: t, readyAt: &t, params: s.m.addLayerServices(name)}
 }
 
 func (s *pollSuite) TestNewHeadWithNoLayerStartsABuild() {
@@ -423,6 +423,7 @@ func (s *pollSuite) TestRateLimitEndsThePoll() {
 
 func (s *pollSuite) TestEachReadyLayerGetsItsWatch() {
 	s.readyLayer("onyx-1111")
+	s.m.apps["onyx-1111"].kind = KindLayerV1 // a layer of the first kind is a layer too
 	s.readyLayer("onyx-6fb7")
 	s.m.apps["onyx-2222"] = &fakeApp{kind: KindLayer, client: true, created: s.now} // being built
 	s.m.apps["onyx-1111-rustfs"] = &fakeApp{kind: KindLayerApp, root: "onyx-1111", client: true}

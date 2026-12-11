@@ -33,6 +33,8 @@ const (
 	// ErrNotReady is a layer that does not exist or is not marked ready,
 	// which no live app joins.
 	ErrNotReady = "LayerNotReady"
+	// ErrServiceFailed is a layer's data service whose status is failed.
+	ErrServiceFailed = "ServiceFailed"
 )
 
 // MachinesAPI is what the activities call on machines-api.
@@ -47,6 +49,17 @@ type MachinesAPI interface {
 	StartMachine(ctx context.Context, app, id string) error
 	StopMachine(ctx context.Context, app, id string) error
 	Logs(ctx context.Context, app, token string) ([]machines.LogLine, string, error)
+
+	ListPostgres(ctx context.Context) ([]machines.Postgres, error)
+	GetPostgres(ctx context.Context, id string) (*machines.Postgres, error)
+	CreatePostgres(ctx context.Context, in machines.CreatePostgres) (*machines.Postgres, error)
+	DeletePostgres(ctx context.Context, id string) error
+	ListPostgresUsers(ctx context.Context, id string) ([]machines.PostgresUser, error)
+	CreatePostgresUser(ctx context.Context, id string, u machines.PostgresUser) error
+	ListValkey(ctx context.Context) ([]string, error)
+	GetValkey(ctx context.Context, name string) (*machines.AddOn, error)
+	CreateValkey(ctx context.Context, name, plan string) error
+	DeleteValkey(ctx context.Context, name string) error
 }
 
 // ImageResolver finds the digest of a fork image.
@@ -134,8 +147,9 @@ func (a *Activities) CreateApp(ctx context.Context, in machines.CreateApp) error
 }
 
 // CheckRecordReady succeeds once the app's record is ready: for a layer,
-// its CloudNativePG cluster and Valkey; for a layer app, its namespace,
-// actor and policies. It fails, to be retried, until then.
+// its set secrets from its data services (or, of KindLayerV1, its own
+// CloudNativePG cluster and Valkey); for a layer app, its namespace, actor
+// and policies. It fails, to be retried, until then.
 func (a *Activities) CheckRecordReady(ctx context.Context, app string) error {
 	s, err := a.Machines.GetSet(ctx, app)
 	if err != nil {
@@ -396,10 +410,13 @@ func (a *Activities) SetReady(ctx context.Context, in SetReadyInput) error {
 	return classify(err)
 }
 
-// LayerSet is a layer's state as the retire and the watch read it.
+// LayerSet is a layer's state as the build, the retire and the watch read
+// it.
 type LayerSet struct {
 	Exists bool `json:"exists"`
-	Ready  bool `json:"ready"`
+	// Kind is the layer's kind, KindLayer or KindLayerV1.
+	Kind  string `json:"kind,omitempty"`
+	Ready bool   `json:"ready"`
 	// LayerApps are the layer's own apps, which the client made.
 	LayerApps []string `json:"layer_apps"`
 	// Members are the members people made, its previews.
@@ -427,11 +444,11 @@ func (a *Activities) GetLayer(ctx context.Context, layer string) (LayerSet, erro
 		return LayerSet{}, classify(err)
 	case err != nil:
 		return LayerSet{}, classify(err)
-	case s.Kind != KindLayer || s.Root != "":
+	case !IsLayerKind(s.Kind) || s.Root != "":
 		return LayerSet{}, temporal.NewNonRetryableApplicationError(
 			fmt.Sprintf("%s is an app of kind %s, not a persistence layer", layer, s.Kind), ErrNotALayer, nil)
 	}
-	return LayerSet{Exists: true, Ready: s.Ready, LayerApps: s.ClientMembers(), Members: s.PersonMembers()}, nil
+	return LayerSet{Exists: true, Kind: s.Kind, Ready: s.Ready, LayerApps: s.ClientMembers(), Members: s.PersonMembers()}, nil
 }
 
 // gone reports whether app is missing from the client's own apps.
@@ -506,7 +523,7 @@ func (a *Activities) GetLayerStatus(ctx context.Context, layer string) (LayerSta
 		if err != nil {
 			return LayerStatus{}, classify(err)
 		}
-		if s.Kind == KindLayer && s.Root == "" && s.Ready && s.CreatedAt.After(self.CreatedAt) {
+		if IsLayerKind(s.Kind) && s.Root == "" && s.Ready && s.CreatedAt.After(self.CreatedAt) {
 			newest = false
 			break
 		}

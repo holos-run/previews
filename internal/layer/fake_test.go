@@ -32,6 +32,7 @@ type fakeApp struct {
 // fakeMachines is machines-api in memory, with the set extension and the
 // destroy refusal of a root with members.
 type fakeMachines struct {
+	fakeServices
 	mu    sync.Mutex
 	apps  map[string]*fakeApp
 	logs  map[string][]machines.LogLine
