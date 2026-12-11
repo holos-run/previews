@@ -135,7 +135,8 @@ func deployLive(ctx workflow.Context, layer, commit string) (*DeployLiveResult, 
 //   - A live deploy a person terminated or cancelled is left stopped,
 //     unless it was for an older commit.
 //   - A failed live deploy is started again for a new commit, or for the
-//     same commit once retryAfter has passed since it closed.
+//     same commit once retryAfter (PollInput.RetryLiveFailedAfter, 20
+//     minutes by default) has passed since it closed.
 //   - Otherwise, no live app, one gone since its deploy, one at another
 //     commit, or one whose deploy is no longer on record (the namespace
 //     keeps a closed workflow for 3 days), it is deployed. A deploy of the

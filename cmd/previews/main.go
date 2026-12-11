@@ -37,7 +37,10 @@ import (
 	"strings"
 
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 
 	"github.com/holos-run/previews/internal/layer"
 	"github.com/holos-run/previews/internal/temporalx"
@@ -60,6 +63,7 @@ func main() {
 // starter is the part of the Temporal client the commands use.
 type starter interface {
 	ExecuteWorkflow(ctx context.Context, opts client.StartWorkflowOptions, workflow any, args ...any) (client.WorkflowRun, error)
+	DescribeWorkflowExecution(ctx context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error)
 }
 
 var dial = func() (starter, func(), error) {
@@ -143,9 +147,16 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if err := in.Validate(); err != nil {
 			return err
 		}
+		// A start attaches to a running deploy of the layer, which must be
+		// for the same commit: one for another commit is refused, not
+		// joined.
+		id := layer.DeployLiveWorkflowID(in.Layer)
+		if err := refuseOtherCommit(ctx, id, in.Commit); err != nil {
+			return err
+		}
 		// The memo the poll reads the live app's commit from.
 		memo := map[string]any{layer.MemoCommit: in.Commit}
-		return start(ctx, out, layer.DeployLiveWorkflowID(in.Layer), layer.DeployLiveName, in, memo, *wait, &layer.DeployLiveResult{})
+		return start(ctx, out, id, layer.DeployLiveName, in, memo, *wait, &layer.DeployLiveResult{})
 	case "poll-schema":
 		fs := flag.NewFlagSet("poll-schema", flag.ContinueOnError)
 		wait := fs.Bool("wait", false, "wait for the poll and print its result")
@@ -159,6 +170,39 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	default:
 		return errors.New(usage)
 	}
+}
+
+// refuseOtherCommit refuses a start of id for commit while a run of id
+// runs for another commit, which the start would attach to.
+func refuseOtherCommit(ctx context.Context, id, commit string) error {
+	c, closeFn, err := dial()
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	resp, err := c.DescribeWorkflowExecution(ctx, id, "")
+	var nf *serviceerror.NotFound
+	if errors.As(err, &nf) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	info := resp.GetWorkflowExecutionInfo()
+	if info.GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		return nil
+	}
+	var running string
+	if p, ok := info.GetMemo().GetFields()[layer.MemoCommit]; ok {
+		_ = converter.GetDefaultDataConverter().FromPayload(p, &running)
+	}
+	if running != commit {
+		if running == "" {
+			running = "a commit not in its memo"
+		}
+		return fmt.Errorf("%s is running for %s, not %s: wait for it to finish, or cancel it, then deploy %s", id, running, commit, commit)
+	}
+	return nil
 }
 
 func start(ctx context.Context, out io.Writer, id, wf string, in any, memo map[string]any, wait bool, result any) error {

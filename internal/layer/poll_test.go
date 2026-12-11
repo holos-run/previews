@@ -98,6 +98,19 @@ func (f *fakeTemporal) DescribeWorkflowExecution(_ context.Context, id, _ string
 	return r, nil
 }
 
+// cancel asks the running run of id to cancel, as Temporal does, and
+// reports whether one ran.
+func (f *fakeTemporal) cancel(id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, ok := f.runs[id]
+	if !ok || r.WorkflowExecutionInfo.Status != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		return false
+	}
+	r.WorkflowExecutionInfo.Status = enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED
+	return true
+}
+
 // put records a run of id, closed at closed unless it runs, started by
 // the poll for commit when commit is set.
 func (f *fakeTemporal) put(id string, status enumspb.WorkflowExecutionStatus, closed time.Time, commit string) {
@@ -224,6 +237,31 @@ func (s *pollSuite) TestAHeadThatKeepsItsSchemaMovesTheLiveApp() {
 	s.False(res.Started)
 	s.True(res.LiveStarted)
 	s.Equal("its live app runs commit "+older, res.LiveReason)
+}
+
+func (s *pollSuite) TestAFailedLiveDeployIsRetriedAfter20Minutes() {
+	s.readyLayer("onyx-6fb7")
+	s.liveApp("onyx-6fb7")
+	s.expectWatch("onyx-6fb7")
+	s.tmp.put(DeployLiveWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, s.now.Add(-10*time.Minute), commit)
+	res := s.poll()
+	s.False(res.LiveStarted)
+	s.Equal("its last live deploy failed; started again after 2026-12-06T12:10:00Z", res.LiveReason)
+
+	// 30 minutes after it failed, the next poll starts it again.
+	env := s.NewTestWorkflowEnvironment()
+	env.SetStartTime(s.now)
+	Register(env, s.acts)
+	env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: "onyx-6fb7"}).Return(nil).Once()
+	env.OnWorkflow(DeployLiveName, mock.Anything, DeployLiveInput{Layer: "onyx-6fb7", Commit: commit}).Return(DeployLiveResult{}, nil).Once()
+	s.tmp.put(DeployLiveWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, s.now.Add(-30*time.Minute), commit)
+	env.ExecuteWorkflow(PollSchemaName, PollInput{})
+	s.NoError(env.GetWorkflowError())
+	var again PollResult
+	s.NoError(env.GetWorkflowResult(&again))
+	s.True(again.LiveStarted)
+	s.Equal("its last live deploy failed more than 20m0s ago", again.LiveReason)
+	env.AssertExpectations(s.T())
 }
 
 func (s *pollSuite) TestARunningLiveDeployIsLeftAlone() {

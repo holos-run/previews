@@ -253,13 +253,34 @@ func (a *Activities) describe(ctx context.Context, id string) (WorkflowState, er
 	return st, nil
 }
 
+// CheckWorkflowDone succeeds once no run of the workflow ID is running,
+// and fails, to be retried, until then.
+func (a *Activities) CheckWorkflowDone(ctx context.Context, id string) error {
+	st, err := a.describe(ctx, id)
+	if err != nil {
+		return err
+	}
+	if st.Running {
+		return fmt.Errorf("workflow %s is still running", id)
+	}
+	return nil
+}
+
 // PollInput starts PollSchema. The zero value takes the defaults.
 type PollInput struct {
 	// RetryFailedAfter is how long a build that failed for the same commit
 	// is left before the poll starts it again: 6 hours by default. A new
 	// commit on the branch starts it at once.
 	RetryFailedAfter time.Duration `json:"retry_failed_after,omitempty"`
+	// RetryLiveFailedAfter is how long a live deploy that failed for the
+	// same commit is left before the poll starts it again: 20 minutes by
+	// default, since a live deploy is one app's deploy, not a layer's
+	// build. A new commit starts it at once.
+	RetryLiveFailedAfter time.Duration `json:"retry_live_failed_after,omitempty"`
 }
+
+// DefaultRetryLiveFailedAfter is PollInput.RetryLiveFailedAfter's default.
+const DefaultRetryLiveFailedAfter = 20 * time.Minute
 
 // PollResult is what one poll found and did.
 type PollResult struct {
@@ -340,6 +361,10 @@ func PollSchema(ctx workflow.Context, in PollInput) (PollResult, error) {
 	if retryAfter <= 0 {
 		retryAfter = 6 * time.Hour
 	}
+	retryLiveAfter := in.RetryLiveFailedAfter
+	if retryLiveAfter <= 0 {
+		retryLiveAfter = DefaultRetryLiveFailedAfter
+	}
 	log := workflow.GetLogger(ctx)
 	var out PollResult
 
@@ -400,7 +425,7 @@ func PollSchema(ctx workflow.Context, in PollInput) (PollResult, error) {
 		if ls.Exists && ls.Ready {
 			// The head moved and its schema did not, or the layer has no
 			// live app yet: the live app is deployed in place of a build.
-			if err := pollLive(ctx, &out, ls, wf, retryAfter); err != nil {
+			if err := pollLive(ctx, &out, ls, wf, retryLiveAfter); err != nil {
 				return out, err
 			}
 		}

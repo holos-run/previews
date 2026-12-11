@@ -26,7 +26,12 @@ type layerSuite struct {
 	m    *fakeMachines
 	img  *fakeImages
 	fly  *fakeFly
+	tmp  *fakeTemporal
 	acts *Activities
+	// onCancelLive runs when a retire cancels a running live deploy, as
+	// that deploy would act before it ends.
+	onCancelLive func()
+	cancels      []string
 }
 
 func TestLayerWorkflows(t *testing.T) { suite.Run(t, new(layerSuite)) }
@@ -36,8 +41,24 @@ func (s *layerSuite) SetupTest() {
 	s.m = newFakeMachines()
 	s.img = &fakeImages{}
 	s.fly = &fakeFly{m: s.m, failures: map[string]int{}}
-	s.acts = &Activities{Machines: s.m, Images: s.img, Source: fakeSource{}, Fly: s.fly, Tokens: fakeTokens{}, Mirror: &fakeMirror{}, Beat: time.Millisecond}
+	s.tmp = &fakeTemporal{}
+	s.cancels, s.onCancelLive = nil, nil
+	s.acts = &Activities{Machines: s.m, Images: s.img, Source: fakeSource{}, Fly: s.fly, Tokens: fakeTokens{}, Mirror: &fakeMirror{}, Temporal: s.tmp, Beat: time.Millisecond}
 	Register(s.env, s.acts)
+	// A retire cancels the layer's live deploy: Temporal answers that it
+	// does not know one that is not running.
+	s.env.OnRequestCancelExternalWorkflow(mock.Anything, mock.Anything, mock.Anything).Return(func(_, id, _ string) error {
+		s.m.mu.Lock()
+		s.cancels = append(s.cancels, id)
+		s.m.mu.Unlock()
+		if !s.tmp.cancel(id) {
+			return &temporal.UnknownExternalWorkflowExecutionError{}
+		}
+		if s.onCancelLive != nil {
+			s.onCancelLive()
+		}
+		return nil
+	}).Maybe()
 }
 
 func (s *layerSuite) TearDownTest() { s.env.AssertExpectations(s.T()) }
@@ -493,4 +514,57 @@ func (s *layerSuite) TestWatchRetiresAnOldLayerWithItsLiveApp() {
 	s.False(s.m.exists("onyx-1111"))
 	s.False(s.m.exists("onyx-1111-live"))
 	s.True(s.m.exists("onyx-2222-live"))
+}
+
+func (s *layerSuite) TestBuildCancelledDuringItsLiveDeployIsCancelled() {
+	s.expectWatch("onyx-6fb7")
+	// The live deploy runs long, and the build is cancelled meanwhile.
+	s.env.OnWorkflow(DeployLiveName, mock.Anything, DeployLiveInput{Layer: "onyx-6fb7", Commit: commit}).Return(
+		func(ctx workflow.Context, _ DeployLiveInput) (DeployLiveResult, error) {
+			err := workflow.Sleep(ctx, 2*time.Hour)
+			return DeployLiveResult{}, err
+		}).Once()
+	s.env.RegisterDelayedCallback(func() { s.env.CancelWorkflow() }, time.Hour)
+	s.env.ExecuteWorkflow(BuildLayerName, BuildInput{Schema: schema, Commit: commit})
+	s.True(s.env.IsWorkflowCompleted())
+	err := s.env.GetWorkflowError()
+	s.True(temporal.IsCanceledError(err), "%v", err)
+}
+
+func (s *layerSuite) TestRetireCancelsARunningLiveDeploy() {
+	s.builtLayer("onyx-6fb7", time.Now())
+	s.tmp.put(DeployLiveWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, time.Time{}, commit)
+	// The deploy, past its ready check, made the live app before it
+	// ended, after the retire's first reads.
+	s.onCancelLive = func() {
+		s.m.mu.Lock()
+		defer s.m.mu.Unlock()
+		s.m.apps["onyx-6fb7-live"] = &fakeApp{kind: KindLive, root: "onyx-6fb7", client: true, created: time.Now()}
+	}
+	s.env.ExecuteWorkflow(RetireLayerName, RetireInput{Layer: "onyx-6fb7"})
+	s.NoError(s.env.GetWorkflowError())
+	s.Equal([]string{DeployLiveWorkflowID("onyx-6fb7")}, s.cancels)
+	destroys := s.m.callsLike("destroy ")
+	s.Equal("destroy onyx-6fb7-live", destroys[0])
+	s.Equal("destroy onyx-6fb7", destroys[len(destroys)-1])
+	s.Empty(s.m.apps)
+}
+
+func (s *layerSuite) TestRetireDestroysAnAppMadeWhileItDestroys() {
+	s.builtLayer("onyx-6fb7", time.Now())
+	// The live app appears while the retire destroys the layer's apps, as
+	// by a deploy the cancel did not reach in time.
+	s.m.onDestroy = func(name string) {
+		if name == "onyx-6fb7-background" {
+			s.m.apps["onyx-6fb7-live"] = &fakeApp{kind: KindLive, root: "onyx-6fb7", client: true, created: time.Now()}
+		}
+	}
+	s.env.ExecuteWorkflow(RetireLayerName, RetireInput{Layer: "onyx-6fb7"})
+	s.NoError(s.env.GetWorkflowError())
+	destroys := s.m.callsLike("destroy ")
+	s.Equal([]string{"destroy onyx-6fb7-live", "destroy onyx-6fb7"}, destroys[len(destroys)-2:])
+	s.Empty(s.m.apps)
+	// No live deploy ran, so none was cancelled; the request was answered
+	// with Temporal's not-found.
+	s.Equal([]string{DeployLiveWorkflowID("onyx-6fb7")}, s.cancels)
 }

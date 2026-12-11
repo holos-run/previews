@@ -95,7 +95,10 @@ done.
 8. Deploy the layer's live app at the commit, `DeployLive` (below), as a
    child under `deploy-live-<layer>`. A live deploy that fails is logged
    and named in the result's `live_error`, and fails no build: the layer
-   is ready, and the next poll deploys the live app again.
+   is ready, and the poll starts the live deploy again once 20 minutes
+   have passed since it failed (`PollInput.RetryLiveFailedAfter`). A
+   build cancelled during this step ends cancelled, and its live deploy
+   with it.
 
 ## The live app
 
@@ -128,15 +131,24 @@ attaches to a running one, and carries the commit in its memo
 (`commit`). That memo is how the poll knows what the live app runs: the
 commit of the layer's last live deploy that completed. The people of the
 creator client's project in holos-run/distro open it as they open the
-layer's other members. The layer's retire destroys the live
-app first, then the layer's own apps; the live app is the client's, so it
-keeps no layer from being retired.
+layer's other members. The layer's retire cancels a running live deploy,
+then destroys the live app first, then the layer's own apps; the live app
+is the client's, so it keeps no layer from being retired.
+
+While `<layer>-live` exists, machines-api keeps the layer's background
+running, its 3 CPUs among them: the live app is a member of a kind that
+does not serve, as a preview is, and the background does its indexing.
+Marina is sized for a layer, two previews and the live app awake at once,
+about 11 of its 12 gVisor CPUs.
 
 Deploy it by hand, as the starter:
 
 ```sh
 go run ./cmd/previews deploy-live --layer onyx-6fb7 --commit <fork sha> --wait
 ```
+
+A start for the commit of a running live deploy attaches to it; a start
+for another commit while one runs is refused, naming the commit it runs.
 
 ### Why the worker never builds, migrates or calls Onyx
 
@@ -205,7 +217,9 @@ was down are not run in a burst. Each poll:
    - the last live deploy completed for the head and the live app exists;
    - a person terminated or cancelled the last live deploy: it stays
      stopped, unless it was for an older commit;
-   - the last live deploy failed for the head less than 6 hours ago.
+   - the last live deploy failed for the head less than 20 minutes ago
+     (`PollInput.RetryLiveFailedAfter`): a live deploy is one app's, so it
+     is retried far sooner than a build.
 
    So a head that moves and keeps its schema moves the live app in place
    of a build, and a ready layer with no live app, such as one built
@@ -246,8 +260,12 @@ go run ./cmd/previews retire-layer onyx-6fb7 --wait
 `RetireLayer` refuses a layer that previews still use, naming them, and
 destroys nothing then. Otherwise it closes the layer to joins, reads it again
 (a preview that joined in between stops the retire and reopens the layer),
-destroys the live app, then the three layer apps and then the record.
-machines-api refuses the record's destroy while it has members, too.
+cancels the layer's live deploy, `deploy-live-<layer>`, if one runs, and
+waits for it to end, so that no deploy past its ready check makes the live
+app after the retire has read the layer. It reads the layer again, destroys
+the live app, then the three layer apps, reads the layer once more for an
+app made meanwhile, and destroys the record. machines-api refuses the
+record's destroy while it has members, too.
 
 `WatchLayer`, started by the build, reads the layer every 2 minutes and
 retires it once it is not the newest ready layer and has had no preview for

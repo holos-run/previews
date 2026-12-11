@@ -6,8 +6,13 @@ import (
 	"strings"
 	"testing"
 
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	workflowpb "go.temporal.io/api/workflow/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 
 	"github.com/holos-run/previews/internal/layer"
 )
@@ -26,6 +31,20 @@ type fakeStarter struct {
 	opts client.StartWorkflowOptions
 	wf   any
 	args []any
+	// running is the memo commit of a running run of every ID, "" for
+	// none.
+	running string
+}
+
+func (f *fakeStarter) DescribeWorkflowExecution(_ context.Context, id, _ string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+	if f.running == "" {
+		return nil, serviceerror.NewNotFound("workflow not found for ID: " + id)
+	}
+	p, _ := converter.GetDefaultDataConverter().ToPayload(f.running)
+	return &workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
+		Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+		Memo:   &commonpb.Memo{Fields: map[string]*commonpb.Payload{layer.MemoCommit: p}},
+	}}, nil
 }
 
 func (f *fakeStarter) ExecuteWorkflow(_ context.Context, opts client.StartWorkflowOptions, wf any, args ...any) (client.WorkflowRun, error) {
@@ -130,5 +149,21 @@ func TestDeployLive(t *testing.T) {
 	f = withFake(t)
 	if err := run(context.Background(), []string{"deploy-live", "--layer", "onyx-6fb7", "--commit", "main"}, &bytes.Buffer{}); err == nil || f.wf != nil {
 		t.Fatalf("want a refusal before any start, got %v", err)
+	}
+}
+
+func TestDeployLiveRefusesARunningDeployOfAnotherCommit(t *testing.T) {
+	sha := strings.Repeat("b", 40)
+	f := withFake(t)
+	f.running = strings.Repeat("c", 40)
+	err := run(context.Background(), []string{"deploy-live", "--layer", "onyx-6fb7", "--commit", sha}, &bytes.Buffer{})
+	if err == nil || f.wf != nil || !strings.Contains(err.Error(), "deploy-live-onyx-6fb7 is running for "+f.running+", not "+sha) {
+		t.Fatalf("want a refusal before any start, got %v", err)
+	}
+	// One for the same commit is attached to.
+	f = withFake(t)
+	f.running = sha
+	if err := run(context.Background(), []string{"deploy-live", "--layer", "onyx-6fb7", "--commit", sha}, &bytes.Buffer{}); err != nil || f.wf != layer.DeployLiveName {
+		t.Fatalf("want a start that attaches, got %v %v", err, f.wf)
 	}
 }
