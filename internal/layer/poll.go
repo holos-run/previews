@@ -153,7 +153,7 @@ func (a *Activities) ListReadyLayers(ctx context.Context) ([]string, error) {
 		if err != nil {
 			return nil, classify(err)
 		}
-		if s.Kind == KindLayer && s.Root == "" && s.Ready {
+		if IsLayerKind(s.Kind) && s.Root == "" && s.Ready {
 			out = append(out, n)
 		}
 	}
@@ -174,14 +174,38 @@ func (a *Activities) CheckLayerSchema(ctx context.Context, in BuildInput) error 
 	if err != nil || !ls.Exists {
 		return err
 	}
-	err = a.Machines.CreateApp(ctx, machines.CreateApp{
-		Name: in.Layer(), Kind: KindLayer, Params: map[string]string{"schema": in.Schema},
-	})
+	create, err := a.repeatCreate(ctx, ls, in)
+	if err != nil {
+		return err
+	}
+	err = a.Machines.CreateApp(ctx, create)
 	if machines.IsRefused(err) {
 		return temporal.NewNonRetryableApplicationError(
 			fmt.Sprintf("layer %s is not the layer of schema %s: %v", in.Layer(), in.Schema, err), ErrLayerSchema, err)
 	}
 	return err
+}
+
+// repeatCreate is the create of the layer ls, which exists, for a schema:
+// of its own kind, and for a layer of KindLayer with the data services the
+// build made for it, as the build created it.
+func (a *Activities) repeatCreate(ctx context.Context, ls LayerSet, in BuildInput) (machines.CreateApp, error) {
+	create := machines.CreateApp{Name: in.Layer(), Kind: ls.Kind, Params: map[string]string{"schema": in.Schema}}
+	if ls.Kind == KindLayerV1 {
+		return create, nil
+	}
+	pg, err := a.findPostgres(ctx, in.Layer())
+	if err != nil {
+		return create, err
+	}
+	if pg == nil {
+		return create, temporal.NewNonRetryableApplicationError(
+			fmt.Sprintf("layer %s exists, but its managed Postgres %s is gone; retire the layer and build it again", in.Layer(), PostgresName(in.Layer())),
+			ErrServiceGone, nil)
+	}
+	create.Params["postgres"] = pg.ID
+	create.Params["valkey"] = ValkeyName(in.Layer())
+	return create, nil
 }
 
 // WorkflowState is the latest run of a workflow ID, as the poll reads it.
@@ -410,7 +434,12 @@ func PollSchema(ctx workflow.Context, in PollInput) (PollResult, error) {
 		// The name holds only four hex digits of the revision: a layer of
 		// another schema with the same name is refused, loudly.
 		if err := workflow.ExecuteActivity(quick(ctx), a.CheckLayerSchema, in2).Get(ctx, nil); err != nil {
-			log.Error("the head's layer name is taken by another schema", "layer", out.Layer, "head", out.Head, "error", err)
+			var ae *temporal.ApplicationError
+			if errors.As(err, &ae) && ae.Type() == ErrServiceGone {
+				log.Error("the head's layer has lost its managed Postgres", "layer", out.Layer, "head", out.Head, "error", err)
+			} else {
+				log.Error("the head's layer name is taken by another schema", "layer", out.Layer, "head", out.Head, "error", err)
+			}
 			return out, fmt.Errorf("check the schema of %s: %w", out.Layer, err)
 		}
 	}

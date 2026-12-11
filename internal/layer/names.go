@@ -3,8 +3,9 @@
 // layer) and their activities.
 //
 // A persistence layer is one Onyx schema revision's shared data: an app of
-// kind onyx-root on marina (CloudNativePG and Valkey), and three apps of
-// kind onyx-data that join it, <layer>-rustfs, <layer>-opensearch and
+// kind onyx-root-v2 on marina, on a managed Postgres and a Valkey add-on the
+// workflows make through the Fly API, and three apps of kind onyx-data that
+// join it, <layer>-rustfs, <layer>-opensearch and
 // <layer>-background. Previews (kind onyx-app) join a layer with fly
 // itself. The workflows also keep one live Onyx app on each layer,
 // <layer>-live (kind onyx-live), at the head of the fork's default branch.
@@ -24,12 +25,48 @@ const TaskQueue = "previews"
 // set. A layer whose kind has another name is not a layer to the workflows,
 // so a rename there and here goes out together.
 const (
-	KindLayer    = "onyx-root"
+	// KindLayer is the kind of the layers the workflows build: a root on
+	// the managed Postgres and Valkey it names (postgres and valkey).
+	KindLayer = "onyx-root-v2"
+	// KindLayerV1 is the first layer kind, which runs its own CloudNativePG
+	// and Valkey. The workflows build no new layer of it, but read, rebuild
+	// and retire the layers of it that still run, until the item
+	// remove-the-old-onyx-graph-versions removes the kind.
+	KindLayerV1  = "onyx-root"
 	KindLayerApp = "onyx-data"
 	// KindLive is the live app's kind: an onyx-app the client creates,
 	// since machines-api lets a kind be created by people or by the
 	// clients its AppKind names, never both, and people make onyx-app.
 	KindLive = "onyx-live"
+)
+
+// IsLayerKind reports whether kind is a persistence layer's, of either
+// version.
+func IsLayerKind(kind string) bool { return kind == KindLayer || kind == KindLayerV1 }
+
+// The names of a layer's data services, which a layer of KindLayer names
+// as its parameters. The managed Postgres is found by its display name,
+// since its record's name is an id machines-api picks; the Valkey add-on is
+// addressed by its name, which is its record's and its namespace's, so it
+// cannot be the layer's own.
+func PostgresName(layer string) string { return layer + "-postgres" }
+
+// ValkeyName is the name of the layer's Valkey add-on.
+func ValkeyName(layer string) string { return layer + "-valkey" }
+
+// The plans of a layer's data services: empty is the platform's default,
+// as fly mpg create and fly redis create send with no --plan.
+const (
+	PostgresPlan = ""
+	ValkeyPlan   = ""
+)
+
+// MemberUser is the managed Postgres user of the layer's members, of the
+// role MemberRole, whose DATABASE_URL the layer gives its previews. The
+// platform keeps the name writer for the role itself.
+const (
+	MemberUser = "member"
+	MemberRole = "writer"
 )
 
 // LayerApp is one of a layer's own apps: its name's suffix, and how fly

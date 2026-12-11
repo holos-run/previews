@@ -153,7 +153,7 @@ func TestTemporaryRefusalIsRetryable(t *testing.T) {
 	layer := in.Layer()
 	t0 := time.Now().Add(-time.Hour)
 	ready := t0.Add(time.Minute)
-	m.apps[layer] = &fakeApp{kind: KindLayer, client: true, created: t0, readyAt: &ready, params: map[string]string{"schema": schema}}
+	m.apps[layer] = &fakeApp{kind: KindLayer, client: true, created: t0, readyAt: &ready, params: m.addLayerServices(layer)}
 	acts := &Activities{Machines: m}
 	env.RegisterActivity(acts)
 	retryable := func(what string, err error) {

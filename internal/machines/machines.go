@@ -3,7 +3,8 @@
 // previews-worker. It covers the calls the workflows make themselves:
 // creating and destroying apps with a Holos kind, the set extension
 // (GET /v1/apps/{app}/set and PUT /v1/apps/{app}/set/ready, from
-// machines-api v0.37.0), the Machines of an app, and its logs. Deploys go
+// machines-api v0.37.0), the Machines of an app, its logs, and a layer's
+// managed Postgres and Valkey (services.go). Deploys go
 // through the holos-run fly (package fly), as a person's do.
 package machines
 

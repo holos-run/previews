@@ -2,7 +2,9 @@
 
 Temporal workflows that build and retire the **persistence layers** of Onyx
 preview environments on Holos. A layer is one Onyx schema revision's shared
-data: an `onyx-root` app on marina (CloudNativePG and Valkey) and
+data: an `onyx-root-v2` app on marina, on a managed Postgres and a Valkey
+that the workflows make through the Fly API, as a Fly customer makes them,
+so `fly mpg list` and `fly redis list` show them, and
 three apps of kind `onyx-data` that join it, `<layer>-rustfs`,
 `<layer>-opensearch` and `<layer>-background`. Each layer also has one
 **live app**, `<layer>-live` of kind `onyx-live`: Onyx at the head of the
@@ -56,9 +58,43 @@ done.
 0. Check the commit is on the fork's `holos` branch or a `holos-*` branch, which its
    ruleset protects and its images workflow builds (GitHub's compare API,
    anonymously), and refuse it otherwise.
-1. Create the layer, of kind `onyx-root`, with the parameter `schema`.
-2. Wait for its CloudNativePG and Valkey; create the three `onyx-data`
-   apps and wait for them.
+1. Make the layer's data services through the Fly API, as `fly mpg` and
+   `fly redis` do:
+   - Look up the managed Postgres whose name is `<layer>-postgres`
+     (`GET /v1/postgres`), and create it (`POST /v1/postgres`, the
+     platform's default plan) only when there is none. Its id, which
+     machines-api picks, is its record's name. Then put the members' user
+     `member`, of the role `writer`, in its spec
+     (`POST /v1/postgres/<id>/users`), unless its users list it already.
+     The platform keeps the name `writer` for the role itself.
+   - Look up the Valkey add-on `<layer>-valkey` (`ListAddOns`), and create
+     it (`createAddOn`, `upstash_redis`, the default plan, no eviction,
+     since Celery keeps its queues there) only when it is missing.
+     machines-api answers a create whose Valkey is not ready within its
+     wait with an error and keeps the add-on, so a create that fails is
+     followed by a second look.
+   - Wait for both to be ready (`GET /v1/postgres/<id>`, `GetAddOn`), for
+     up to 40 minutes, and stop the build with `ServiceFailed` on a status
+     of `failed` (Postgres) or `error` (Valkey). machines-api reads a
+     service that is not ready after 30 minutes as failed.
+
+   Each look comes before a create, so a Temporal retry, or a second
+   build, makes no second copy. A Postgres of the layer's name that the
+   client may only view, another creator's in its project, is skipped: it
+   is never taken, nor destroyed. A service found failed while no layer
+   record names it is destroyed and made again, so a failure does not block
+   the layer for good; under a layer, a failed service stops the build, and
+   the layer must be retired first. Then create the layer, of kind
+   `onyx-root-v2`, with the parameters `schema`, `postgres` (the
+   Postgres's id) and `valkey` (the add-on's name).
+
+   A rebuild of a layer of the first kind, `onyx-root`, which ran its own
+   CloudNativePG and Valkey, makes no service and creates the layer with
+   its own kind, so the layers that still run it are rebuilt and retired as
+   before, until the item remove-the-old-onyx-graph-versions removes it.
+2. Wait for the layer's record, whose graph reads the services'
+   credentials and CA Secrets in the cluster and writes the layer's set
+   secrets from them; create the three `onyx-data` apps and wait for them.
 3. Find the fork's images for the commit, by digest:
    `onyx-layer-rustfs-nginx`, `onyx-layer-opensearch-nginx` and
    `onyx-backend`, tagged `sha-<commit>` on `ghcr.io/holos-run`.
@@ -265,7 +301,17 @@ waits for it to end, so that no deploy past its ready check makes the live
 app after the retire has read the layer. It reads the layer again, destroys
 the live app, then the three layer apps, reads the layer once more for an
 app made meanwhile, and destroys the record. machines-api refuses the
-record's destroy while it has members, too.
+record's destroy while it has members, too. Last, it destroys the layer's
+managed Postgres (`DELETE /v1/postgres/<id>`, for each of the name) and
+Valkey (`deleteAddOn`), once nothing reads their Secrets. A service that is
+gone already counts as destroyed: a 404 for the Postgres, and, for the
+Valkey, whose destroy machines-api answers with an error for a name it no
+longer finds, its absence from `ListAddOns`. A retire run for a layer that
+is gone destroys its services too, so a retire that failed after the
+record's destroy, run again, leaves none; a layer of the first kind has
+none to destroy. While the layer's build runs, which makes the services
+before the layer's record, the retire destroys no service and fails with
+`LayerBuildRunning`: cancel the build, or wait for it, and retire again.
 
 `WatchLayer`, started by the build, reads the layer every 2 minutes and
 retires it once it is not the newest ready layer and has had no preview for
@@ -287,9 +333,14 @@ setup and first index are never suspended.
 - **The provider is written with Onyx's own functions**, the ones
   `PUT /admin/llm/provider` calls, not through the HTTP API, which only a
   preview serves, behind a person's sign-in.
-- **The worker never reads the layer's database password.** The
-  background, a member that holds the layer's credentials, does the
-  database work.
+- **The worker never reads the layer's database password.** It calls
+  neither a Postgres user's `credentials` nor an attach, and selects no
+  field that carries a password. The layer's graph moves the services'
+  credentials into its set secrets in the cluster, and the background, as
+  `fly-user` through the owner set secrets, runs the migrations. Its
+  GraphQL queries select no add-on field that carries a password
+  (`publicUrl`, `privateUrl`, `password`), and machines-api leaves those
+  out of an answer that does not select them.
 - **Retire is triggered by a poll**, every 2 minutes with a 10-minute
   grace, not by machines-api calling the worker.
 - **The schema poll reads the fork's default branch, not `main`.** The fork

@@ -96,7 +96,12 @@ func (s *layerSuite) TestBuildHappyPath() {
 	s.Equal("onyx-6fb7", live.root)
 	s.True(live.client)
 	s.Equal("machines-api.test/onyx-6fb7-live:sha-"+commit, s.fly.images["onyx-6fb7-live"])
-	s.Equal(map[string]string{"schema": schema}, s.m.apps["onyx-6fb7"].params)
+	// The layer names its services, made first, with the members' user.
+	s.Equal(map[string]string{"schema": schema, "postgres": "pg0001", "valkey": "onyx-6fb7-valkey"}, s.m.apps["onyx-6fb7"].params)
+	s.Equal(KindLayer, s.m.apps["onyx-6fb7"].kind)
+	s.Equal([]string{"postgres create onyx-6fb7-postgres"}, s.m.callsLike("postgres create "))
+	s.Equal([]string{"postgres user pg0001 member writer"}, s.m.callsLike("postgres user "))
+	s.Equal([]string{"valkey create onyx-6fb7-valkey"}, s.m.callsLike("valkey create "))
 	for _, la := range LayerApps {
 		a := s.m.apps["onyx-6fb7-"+la.Suffix]
 		s.Equal(KindLayerApp, a.kind)
@@ -247,9 +252,10 @@ func (s *layerSuite) TestBuildStopsOnARefusal() {
 	s.Len(s.m.callsLike("create "), 1)
 }
 
-// builtLayer is a ready layer with its three apps, as a build leaves it.
+// builtLayer is a ready layer with its services and three apps, as a
+// build leaves it.
 func (s *layerSuite) builtLayer(name string, created time.Time) {
-	s.m.apps[name] = &fakeApp{kind: KindLayer, client: true, created: created, params: map[string]string{"schema": schema}}
+	s.m.apps[name] = &fakeApp{kind: KindLayer, client: true, created: created, params: s.m.addLayerServices(name)}
 	t := created.Add(10 * time.Minute)
 	s.m.apps[name].readyAt = &t
 	for _, la := range LayerApps {
@@ -277,12 +283,17 @@ func (s *layerSuite) TestRetireDestroysAppsThenTheLayer() {
 	s.NoError(s.env.GetWorkflowError())
 	var res RetireResult
 	s.NoError(s.env.GetWorkflowResult(&res))
-	s.Equal("onyx-6fb7", res.Destroyed[len(res.Destroyed)-1])
-	s.Len(res.Destroyed, 4)
+	// The apps, the layer, then its services.
+	s.Equal([]string{"onyx-6fb7", "pg0001", "onyx-6fb7-valkey"}, res.Destroyed[3:])
+	s.Len(res.Destroyed, 6)
 	s.Equal([]string{"ready onyx-6fb7 false"}, s.m.callsLike("ready "))
 	s.Empty(s.m.apps)
+	s.Empty(s.m.postgres)
+	s.Empty(s.m.valkey)
 	destroys := s.m.callsLike("destroy ")
 	s.Equal("destroy onyx-6fb7", destroys[len(destroys)-1])
+	s.Equal([]string{"postgres destroy pg0001"}, s.m.callsLike("postgres destroy "))
+	s.Equal([]string{"valkey destroy onyx-6fb7-valkey"}, s.m.callsLike("valkey destroy "))
 }
 
 func (s *layerSuite) TestRetireBacksOffWhenAPreviewJoinsBeforeTheClose() {

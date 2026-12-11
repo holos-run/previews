@@ -30,10 +30,13 @@ var a *Activities
 // its deploy.
 var (
 	recordWait = 20 * time.Minute
-	imageWait  = 2 * time.Hour
-	deployWait = 90 * time.Minute
-	setupWait  = 30 * time.Minute
-	indexWait  = 60 * time.Minute
+	// serviceWait is longer than the 30 minutes after which machines-api
+	// reads a data service that is not ready as failed.
+	serviceWait = 40 * time.Minute
+	imageWait   = 2 * time.Hour
+	deployWait  = 90 * time.Minute
+	setupWait   = 30 * time.Minute
+	indexWait   = 60 * time.Minute
 )
 
 func quick(ctx workflow.Context) workflow.Context {
@@ -59,6 +62,22 @@ func polling(ctx workflow.Context, interval, within time.Duration) workflow.Cont
 			BackoffCoefficient:     1.5,
 			MaximumInterval:        3 * interval,
 			NonRetryableErrorTypes: []string{ErrRefused, ErrNotALayer},
+		},
+	})
+}
+
+// servicing is quick for the calls that make a data service: machines-api
+// holds a Valkey's create, and a Postgres user's, up to a few minutes while
+// it waits for them.
+func servicing(ctx workflow.Context) workflow.Context {
+	return workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 6 * time.Minute,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:        5 * time.Second,
+			BackoffCoefficient:     2,
+			MaximumInterval:        time.Minute,
+			MaximumAttempts:        20,
+			NonRetryableErrorTypes: []string{ErrRefused},
 		},
 	})
 }
@@ -112,9 +131,14 @@ type BuildResult struct {
 // failed, and each is idempotent, so the workflow started again for the
 // same layer goes through the steps that are done.
 //
-//  1. Create the onyx-root app, the layer, named after the revision.
-//  2. Wait for its CloudNativePG and Valkey; create the three layer apps'
-//     records and wait for them.
+//  1. Find or create the layer's managed Postgres, with the members' user
+//     in its spec, and its Valkey add-on, and wait for both to be ready; a
+//     failed one fails the build. Then create the onyx-root-v2 app, the
+//     layer, named after the revision, naming both. A rebuild of a layer
+//     of the first kind, onyx-root, makes no service and keeps its kind.
+//  2. Wait for the layer's record, which moves the services' credentials
+//     into its set secrets; create the three layer apps' records and wait
+//     for them.
 //     A rebuild of a ready layer with no previews closes it to joins
 //     until step 6: machines-api keeps the background of a layer the
 //     client has not marked ready running, so its setup is not cut by the
@@ -151,14 +175,27 @@ func BuildLayer(ctx workflow.Context, in BuildInput) (out BuildResult, err error
 	out.Branch = branch
 
 	// 1.
-	if err := workflow.ExecuteActivity(quick(ctx), a.CreateApp, machines.CreateApp{
-		Name: layer, Kind: KindLayer, Params: map[string]string{"schema": in.Schema},
-	}).Get(ctx, nil); err != nil {
+	var existing LayerSet
+	if err := workflow.ExecuteActivity(quick(ctx), a.GetLayer, layer).Get(ctx, &existing); err != nil {
+		return out, fmt.Errorf("read the layer %s: %w", layer, err)
+	}
+	create := machines.CreateApp{Name: layer, Kind: KindLayer, Params: map[string]string{"schema": in.Schema}}
+	if existing.Exists && existing.Kind == KindLayerV1 {
+		create.Kind = KindLayerV1
+	} else {
+		pg, vk, err := ensureServices(ctx, layer)
+		if err != nil {
+			return out, err
+		}
+		create.Params["postgres"] = pg
+		create.Params["valkey"] = vk
+	}
+	if err := workflow.ExecuteActivity(quick(ctx), a.CreateApp, create).Get(ctx, nil); err != nil {
 		return out, fmt.Errorf("create the layer %s: %w", layer, err)
 	}
 	// 2.
 	if err := workflow.ExecuteActivity(polling(ctx, 10*time.Second, recordWait), a.CheckRecordReady, layer).Get(ctx, nil); err != nil {
-		return out, fmt.Errorf("wait for the layer %s's database and Valkey: %w", layer, err)
+		return out, fmt.Errorf("wait for the layer %s's record: %w", layer, err)
 	}
 	for _, la := range LayerApps {
 		app := AppName(layer, la.Suffix)
@@ -274,6 +311,25 @@ func BuildLayer(ctx workflow.Context, in BuildInput) (out BuildResult, err error
 	return out, nil
 }
 
+// ensureServices finds or makes the layer's managed Postgres and Valkey
+// add-on and waits for both to be ready, and returns the Postgres's id and
+// the add-on's name.
+func ensureServices(ctx workflow.Context, layer string) (pg, vk string, err error) {
+	if err := workflow.ExecuteActivity(servicing(ctx), a.EnsurePostgres, layer).Get(ctx, &pg); err != nil {
+		return "", "", fmt.Errorf("make the layer %s's managed Postgres: %w", layer, err)
+	}
+	if err := workflow.ExecuteActivity(servicing(ctx), a.EnsureValkey, layer).Get(ctx, &vk); err != nil {
+		return "", "", fmt.Errorf("make the layer %s's Valkey: %w", layer, err)
+	}
+	if err := workflow.ExecuteActivity(polling(ctx, 10*time.Second, serviceWait), a.CheckPostgresReady, pg).Get(ctx, nil); err != nil {
+		return "", "", fmt.Errorf("wait for the layer %s's managed Postgres %s: %w", layer, pg, err)
+	}
+	if err := workflow.ExecuteActivity(polling(ctx, 10*time.Second, serviceWait), a.CheckValkeyReady, vk).Get(ctx, nil); err != nil {
+		return "", "", fmt.Errorf("wait for the layer %s's Valkey %s: %w", layer, vk, err)
+	}
+	return pg, vk, nil
+}
+
 // waitIndexed waits for the first index of the docs. The index watch in
 // the background logs its line once a boot, or a line saying the index
 // failed. On that failure, or if machines-api lost the line, as on a
@@ -344,16 +400,27 @@ type RetireResult struct {
 // again, cancels the layer's live deploy and waits for it to end, so that
 // none makes the live app after the retire's read, destroys the layer's
 // own apps, its live app first, reads the layer once more for an app made
-// meanwhile, then destroys the record.
+// meanwhile, destroys the record, and last the layer's data services, its
+// managed Postgres and Valkey. A layer that is gone already has its
+// services destroyed too, so a retire run again after a failure leaves
+// none.
 func RetireLayer(ctx workflow.Context, in RetireInput) (RetireResult, error) {
 	var out RetireResult
 	layer := in.Layer
 	var ls LayerSet
+	destroyServices := func() error {
+		var names []string
+		if err := workflow.ExecuteActivity(quick(ctx), a.DestroyServices, layer).Get(ctx, &names); err != nil {
+			return fmt.Errorf("destroy the data services of %s: %w", layer, err)
+		}
+		out.Destroyed = append(out.Destroyed, names...)
+		return nil
+	}
 	if err := workflow.ExecuteActivity(quick(ctx), a.GetLayer, layer).Get(ctx, &ls); err != nil {
 		return out, err
 	}
 	if !ls.Exists {
-		return out, nil
+		return out, destroyServices()
 	}
 	if len(ls.Members) > 0 {
 		return out, errHasMembers(layer, ls.Members)
@@ -410,7 +477,7 @@ func RetireLayer(ctx workflow.Context, in RetireInput) (RetireResult, error) {
 		return out, err
 	}
 	if !ls.Exists {
-		return out, nil
+		return out, destroyServices()
 	}
 	for _, app := range liveFirst(layer, ls.LayerApps) {
 		if err := destroy(app, 10); err != nil {
@@ -420,7 +487,9 @@ func RetireLayer(ctx workflow.Context, in RetireInput) (RetireResult, error) {
 	if err := destroy(layer, 10); err != nil {
 		return out, err
 	}
-	return out, nil
+	// The services last, once nothing reads them: the layer's graph reads
+	// their Secrets while the layer exists.
+	return out, destroyServices()
 }
 
 // liveFirst orders a layer's own apps with its live app first, the one
