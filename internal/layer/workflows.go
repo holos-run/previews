@@ -142,7 +142,7 @@ func BuildLayer(ctx workflow.Context, in BuildInput) (out BuildResult, err error
 	layer := in.Layer()
 	out = BuildResult{Layer: layer}
 
-	// The commit must be on a protected holos-* branch of the fork, whose
+	// The commit must be on a protected holos or holos-* branch of the fork, whose
 	// images its workflow builds; checked before anything is made.
 	var branch string
 	if err := workflow.ExecuteActivity(quick(ctx), a.VerifyCommit, in.Commit).Get(ctx, &branch); err != nil {

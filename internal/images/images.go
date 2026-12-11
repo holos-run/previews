@@ -1,6 +1,6 @@
 // Package images finds the digests of the fork's images for a commit. The
-// fork's "Holos images" workflow builds them on every push to a holos-*
-// branch and tags each sha-<commit> (deployment/fly/README.md in
+// fork's "Holos images" workflow builds them on every push to holos or a
+// holos-* branch and tags each sha-<commit> (deployment/fly/README.md in
 // holos-run/onyx-foss). The worker deploys them by digest with
 // fly deploy --image, since it cannot build an image itself, and
 // machines-api copies an image from ghcr.io/holos-run by digest.

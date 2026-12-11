@@ -53,7 +53,7 @@ done.
 
 `BuildLayer`'s steps, each an activity retried where it failed:
 
-0. Check the commit is on one of the fork's `holos-*` branches, which its
+0. Check the commit is on the fork's `holos` branch or a `holos-*` branch, which its
    ruleset protects and its images workflow builds (GitHub's compare API,
    anonymously), and refuse it otherwise.
 1. Create the layer, of kind `onyx-root`, with the parameter `schema`.
@@ -112,7 +112,7 @@ registers beside `onyx-app` with the same Machines, registries and
 credential, created by `previews-worker` alone. A client's app counts
 toward no member's cap, so a run of the demo still makes its 3 previews.
 
-1. Check the commit is on one of the fork's `holos-*` branches.
+1. Check the commit is on the fork's `holos` branch or a `holos-*` branch.
 2. Refuse a layer that does not exist or is not marked ready
    (`LayerNotReady`).
 3. Create `<layer>-live` of kind `onyx-live`, joined to the layer, and wait
@@ -293,8 +293,8 @@ setup and first index are never suspended.
 - **Retire is triggered by a poll**, every 2 minutes with a 10-minute
   grace, not by machines-api calling the worker.
 - **The schema poll reads the fork's default branch, not `main`.** The fork
-  has no `main` to poll: its default is the dated `holos-*` branch of its
-  last sync with upstream, which a sync moves.
+  has no `main` to poll: its default is `holos`, which carries the fork's
+  commits on upstream's.
 - **The schema poll retires nothing.** Each ready layer's watch retires it;
   the poll only starts a watch that is missing.
 - **The poll also deploys a live app that is missing or behind.** Beside
