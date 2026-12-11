@@ -35,6 +35,11 @@ const (
 	ErrNotReady = "LayerNotReady"
 	// ErrServiceFailed is a layer's data service whose status is failed.
 	ErrServiceFailed = "ServiceFailed"
+	// ErrServiceGone is a layer of KindLayer whose managed Postgres is gone.
+	ErrServiceGone = "LayerServiceGone"
+	// ErrBuildRunning is a retire that would destroy the data services a
+	// running build of the layer uses.
+	ErrBuildRunning = "LayerBuildRunning"
 )
 
 // MachinesAPI is what the activities call on machines-api.

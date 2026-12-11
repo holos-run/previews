@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/mock"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 
@@ -157,5 +159,128 @@ func TestCheckLayerSchemaRepeatsTheCreateOfEitherKind(t *testing.T) {
 	var ae *temporal.ApplicationError
 	if !errors.As(err, &ae) || ae.Type() != ErrLayerSchema {
 		t.Fatalf("want ErrLayerSchema, got %v", err)
+	}
+}
+
+func (s *layerSuite) TestBuildAgainAfterAFailedServiceSucceeds() {
+	s.m.failService = true
+	s.env.ExecuteWorkflow(BuildLayerName, BuildInput{Schema: schema, Commit: commit})
+	s.Error(s.env.GetWorkflowError())
+	s.Contains(s.env.GetWorkflowError().Error(), "type: "+ErrServiceFailed)
+
+	// The platform is well again: the next build destroys the failed
+	// services, which no layer names yet, and makes them again.
+	s.m.failService = false
+	env := s.NewTestWorkflowEnvironment()
+	Register(env, s.acts)
+	env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: "onyx-6fb7"}).Return(nil)
+	env.ExecuteWorkflow(BuildLayerName, BuildInput{Schema: schema, Commit: commit})
+	s.NoError(env.GetWorkflowError())
+	s.Equal([]string{"postgres destroy pg0001"}, s.m.callsLike("postgres destroy "))
+	s.Equal([]string{"valkey destroy onyx-6fb7-valkey"}, s.m.callsLike("valkey destroy "))
+	s.Len(s.m.postgres, 1)
+	s.Equal("pg0002", s.m.apps["onyx-6fb7"].params["postgres"])
+}
+
+func (s *layerSuite) TestRetireLeavesTheServicesOfARunningBuild() {
+	// A build made the services and has not made the layer's record yet.
+	s.m.addLayerServices("onyx-6fb7")
+	s.tmp.put(BuildWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, time.Time{}, "")
+	s.env.ExecuteWorkflow(RetireLayerName, RetireInput{Layer: "onyx-6fb7"})
+	err := s.env.GetWorkflowError()
+	s.Error(err)
+	s.Contains(err.Error(), "type: "+ErrBuildRunning)
+	s.Empty(s.m.callsLike("postgres destroy "))
+	s.Empty(s.m.callsLike("valkey destroy "))
+	s.Len(s.m.postgres, 1)
+	s.Len(s.m.valkey, 1)
+}
+
+func (s *layerSuite) TestServicesOfAnotherCreatorAreNeitherTakenNorDestroyed() {
+	s.expectWatch("onyx-6fb7")
+	// A person of the client's project made a Postgres of the same name,
+	// which the client sees and may not act on.
+	s.m.addLayerServices("other")
+	s.m.postgres["pg0001"].Name = PostgresName("onyx-6fb7")
+	s.m.postgres["pg0001"].viewOnly = true
+	delete(s.m.valkey, ValkeyName("other"))
+	s.env.ExecuteWorkflow(BuildLayerName, BuildInput{Schema: schema, Commit: commit})
+	s.NoError(s.env.GetWorkflowError())
+	s.Equal("pg0002", s.m.apps["onyx-6fb7"].params["postgres"])
+
+	env := s.NewTestWorkflowEnvironment()
+	Register(env, s.acts)
+	env.OnRequestCancelExternalWorkflow(mock.Anything, mock.Anything, mock.Anything).Return(&temporal.UnknownExternalWorkflowExecutionError{}).Maybe()
+	env.ExecuteWorkflow(RetireLayerName, RetireInput{Layer: "onyx-6fb7"})
+	s.NoError(env.GetWorkflowError())
+	s.Equal([]string{"postgres destroy pg0002"}, s.m.callsLike("postgres destroy "))
+	s.Contains(s.m.postgres, "pg0001")
+}
+
+func TestEnsureStopsOnAFailedServiceUnderALayer(t *testing.T) {
+	var ts testsuite.WorkflowTestSuite
+	env := ts.NewTestActivityEnvironment()
+	m := newFakeMachines()
+	params := m.addLayerServices("onyx-6fb7")
+	m.apps["onyx-6fb7"] = &fakeApp{kind: KindLayer, client: true, params: params}
+	m.postgres[params["postgres"]].failed = true
+	m.valkey["onyx-6fb7-valkey"].failed = true
+	acts := &Activities{Machines: m}
+	env.RegisterActivity(acts)
+	for _, act := range []any{acts.EnsurePostgres, acts.EnsureValkey} {
+		_, err := env.ExecuteActivity(act, "onyx-6fb7")
+		var ae *temporal.ApplicationError
+		if !errors.As(err, &ae) || ae.Type() != ErrServiceFailed || !ae.NonRetryable() {
+			t.Fatalf("want ErrServiceFailed, got %v", err)
+		}
+	}
+	if got := m.callsLike("postgres destroy "); len(got) != 0 {
+		t.Fatalf("a layer's Postgres was destroyed: %v", got)
+	}
+	if got := m.callsLike("valkey destroy "); len(got) != 0 {
+		t.Fatalf("a layer's Valkey was destroyed: %v", got)
+	}
+}
+
+func TestEnsureValkeyRetriesACreateThatMadeNothing(t *testing.T) {
+	var ts testsuite.WorkflowTestSuite
+	env := ts.NewTestActivityEnvironment()
+	m := newFakeMachines()
+	m.refuseValkey = true
+	acts := &Activities{Machines: m}
+	env.RegisterActivity(acts)
+	_, err := env.ExecuteActivity(acts.EnsureValkey, "onyx-6fb7")
+	var ae *temporal.ApplicationError
+	if err == nil || (errors.As(err, &ae) && ae.NonRetryable()) {
+		t.Fatalf("want a retryable error, got %v", err)
+	}
+	if len(m.valkey) != 0 {
+		t.Fatalf("valkey %v", m.valkey)
+	}
+}
+
+func TestCheckPostgresReadyRetriesANotFound(t *testing.T) {
+	var ts testsuite.WorkflowTestSuite
+	env := ts.NewTestActivityEnvironment()
+	acts := &Activities{Machines: newFakeMachines()}
+	env.RegisterActivity(acts)
+	_, err := env.ExecuteActivity(acts.CheckPostgresReady, "pg9999")
+	var ae *temporal.ApplicationError
+	if err == nil || (errors.As(err, &ae) && ae.NonRetryable()) {
+		t.Fatalf("want a retryable error, got %v", err)
+	}
+}
+
+func TestCheckLayerSchemaOfALayerWithoutItsPostgres(t *testing.T) {
+	var ts testsuite.WorkflowTestSuite
+	env := ts.NewTestActivityEnvironment()
+	m := newFakeMachines()
+	m.apps["onyx-6fb7"] = &fakeApp{kind: KindLayer, client: true, params: map[string]string{"schema": schema, "postgres": "pg0001", "valkey": "onyx-6fb7-valkey"}}
+	acts := &Activities{Machines: m}
+	env.RegisterActivity(acts)
+	_, err := env.ExecuteActivity(acts.CheckLayerSchema, BuildInput{Schema: schema, Commit: commit})
+	var ae *temporal.ApplicationError
+	if !errors.As(err, &ae) || ae.Type() != ErrServiceGone || !ae.NonRetryable() {
+		t.Fatalf("want ErrServiceGone, got %v", err)
 	}
 }

@@ -79,7 +79,12 @@ done.
      service that is not ready after 30 minutes as failed.
 
    Each look comes before a create, so a Temporal retry, or a second
-   build, makes no second copy. Then create the layer, of kind
+   build, makes no second copy. A Postgres of the layer's name that the
+   client may only view, another creator's in its project, is skipped: it
+   is never taken, nor destroyed. A service found failed while no layer
+   record names it is destroyed and made again, so a failure does not block
+   the layer for good; under a layer, a failed service stops the build, and
+   the layer must be retired first. Then create the layer, of kind
    `onyx-root-v2`, with the parameters `schema`, `postgres` (the
    Postgres's id) and `valkey` (the add-on's name).
 
@@ -304,7 +309,9 @@ Valkey, whose destroy machines-api answers with an error for a name it no
 longer finds, its absence from `ListAddOns`. A retire run for a layer that
 is gone destroys its services too, so a retire that failed after the
 record's destroy, run again, leaves none; a layer of the first kind has
-none to destroy.
+none to destroy. While the layer's build runs, which makes the services
+before the layer's record, the retire destroys no service and fails with
+`LayerBuildRunning`: cancel the build, or wait for it, and retire again.
 
 `WatchLayer`, started by the build, reads the layer every 2 minutes and
 retires it once it is not the newest ready layer and has had no preview for
@@ -330,12 +337,10 @@ setup and first index are never suspended.
   neither a Postgres user's `credentials` nor an attach, and selects no
   field that carries a password. The layer's graph moves the services'
   credentials into its set secrets in the cluster, and the background, as
-  `fly-user` through the owner set secrets, runs the migrations. One
-  caveat: machines-api answers a GraphQL operation with a fixed set of
-  fields, whatever the query selects, so its answer to `GetAddOn`, and to
-  `createAddOn`, of a ready Valkey carries the Valkey URL with its
-  password. The client's types have no field for it, so it is dropped at
-  the decode and reaches no value, error, log line or workflow history.
+  `fly-user` through the owner set secrets, runs the migrations. Its
+  GraphQL queries select no add-on field that carries a password
+  (`publicUrl`, `privateUrl`, `password`), and machines-api leaves those
+  out of an answer that does not select them.
 - **Retire is triggered by a poll**, every 2 minutes with a 10-minute
   grace, not by machines-api calling the worker.
 - **The schema poll reads the fork's default branch, not `main`.** The fork

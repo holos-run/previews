@@ -199,7 +199,9 @@ func (a *Activities) repeatCreate(ctx context.Context, ls LayerSet, in BuildInpu
 		return create, err
 	}
 	if pg == nil {
-		return create, fmt.Errorf("layer %s exists, but its managed Postgres %s is not found", in.Layer(), PostgresName(in.Layer()))
+		return create, temporal.NewNonRetryableApplicationError(
+			fmt.Sprintf("layer %s exists, but its managed Postgres %s is gone; retire the layer and build it again", in.Layer(), PostgresName(in.Layer())),
+			ErrServiceGone, nil)
 	}
 	create.Params["postgres"] = pg.ID
 	create.Params["valkey"] = ValkeyName(in.Layer())
@@ -432,7 +434,12 @@ func PollSchema(ctx workflow.Context, in PollInput) (PollResult, error) {
 		// The name holds only four hex digits of the revision: a layer of
 		// another schema with the same name is refused, loudly.
 		if err := workflow.ExecuteActivity(quick(ctx), a.CheckLayerSchema, in2).Get(ctx, nil); err != nil {
-			log.Error("the head's layer name is taken by another schema", "layer", out.Layer, "head", out.Head, "error", err)
+			var ae *temporal.ApplicationError
+			if errors.As(err, &ae) && ae.Type() == ErrServiceGone {
+				log.Error("the head's layer has lost its managed Postgres", "layer", out.Layer, "head", out.Head, "error", err)
+			} else {
+				log.Error("the head's layer name is taken by another schema", "layer", out.Layer, "head", out.Head, "error", err)
+			}
 			return out, fmt.Errorf("check the schema of %s: %w", out.Layer, err)
 		}
 	}

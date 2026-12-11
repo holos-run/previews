@@ -84,15 +84,19 @@ func TestValkeyCalls(t *testing.T) {
 		if !strings.Contains(g.Query, g.OperationName+"(") {
 			t.Errorf("operation %s is not named in its query %q", g.OperationName, g.Query)
 		}
-		// machines-api answers its fixed fields, whatever the query
-		// selects: the URL with the password among them.
+		// machines-api answers an add-on's URL and password only to a
+		// query that selects them.
+		secret := ""
+		if strings.Contains(g.Query, "publicUrl") || strings.Contains(g.Query, "password") {
+			secret = `,"publicUrl":"rediss://default:` + password + `@valkey:6379","password":"` + password + `"`
+		}
 		switch g.OperationName {
 		case "ListAddOns":
-			_, _ = w.Write([]byte(`{"data":{"addOns":{"nodes":[{"id":"onyx-6fb7-valkey","name":"onyx-6fb7-valkey","privateIp":""}]}}}`))
+			_, _ = w.Write([]byte(`{"data":{"addOns":{"nodes":[{"id":"onyx-6fb7-valkey","name":"onyx-6fb7-valkey"}]}}}`))
 		case "GetAddOn":
-			_, _ = w.Write([]byte(`{"data":{"addOn":{"id":"onyx-6fb7-valkey","name":"onyx-6fb7-valkey","status":"ready","errorMessage":"","publicUrl":"rediss://default:` + password + `@valkey:6379","password":"` + password + `"}}}`))
+			_, _ = w.Write([]byte(`{"data":{"addOn":{"id":"onyx-6fb7-valkey","name":"onyx-6fb7-valkey","status":"ready","errorMessage":""` + secret + `}}}`))
 		case "CreateAddOn":
-			_, _ = w.Write([]byte(`{"data":{"createAddOn":{"addOn":{"name":"onyx-6fb7-valkey","publicUrl":"rediss://default:` + password + `@valkey:6379"}}}}`))
+			_, _ = w.Write([]byte(`{"data":{"createAddOn":{"addOn":{"name":"onyx-6fb7-valkey"` + secret + `}}}}`))
 		case "DeleteAddOn":
 			_, _ = w.Write([]byte(`{"data":null,"errors":[{"message":"You have no managed service gone on this platform.","extensions":{"code":"DENIED"}}]}`))
 		}
@@ -110,9 +114,6 @@ func TestValkeyCalls(t *testing.T) {
 	if err != nil || v.Status != AddOnReady {
 		t.Fatalf("get %+v %v", v, err)
 	}
-	if strings.Contains(v.Name+v.Status+v.ErrorMessage, password) {
-		t.Fatal("the add-on read holds its password")
-	}
 	if err := c.CreateValkey(ctx, "onyx-6fb7-valkey", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -123,9 +124,16 @@ func TestValkeyCalls(t *testing.T) {
 	if !strings.Contains(err.Error(), "no managed service gone") {
 		t.Fatalf("error %v", err)
 	}
+	// No operation selects a field that carries the password, so no
+	// answer carries it.
+	if len(ops) != 4 {
+		t.Fatalf("operations %d, want 4", len(ops))
+	}
 	for _, g := range ops {
-		if strings.Contains(g.Query, "publicUrl") || strings.Contains(g.Query, "password") || strings.Contains(g.Query, "privateUrl") {
-			t.Errorf("%s selects a field that carries a password: %q", g.OperationName, g.Query)
+		for _, field := range []string{"publicUrl", "privateUrl", "password"} {
+			if strings.Contains(g.Query, field) {
+				t.Errorf("%s selects %s: %q", g.OperationName, field, g.Query)
+			}
 		}
 	}
 	input, _ := ops[2].Variables["input"].(map[string]any)

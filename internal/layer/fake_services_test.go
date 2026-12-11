@@ -17,6 +17,26 @@ type fakePostgres struct {
 	// notReady is how many more reads answer it provisioning.
 	notReady int
 	failed   bool
+	// viewOnly is another creator's, which the client sees through its
+	// project and may not act on.
+	viewOnly bool
+}
+
+// status is the Postgres's status as machines-api lists it.
+func (pg *fakePostgres) status() string {
+	switch {
+	case pg.failed:
+		return machines.PostgresFailed
+	case pg.notReady > 0:
+		return "provisioning"
+	}
+	return machines.PostgresReady
+}
+
+// notYours is machines-api's lasting refusal of a call on a service the
+// client may only view.
+func notYours(id string) error {
+	return refusal(http.StatusForbidden, "Managed service "+id+" is not yours: it belongs to your project.")
 }
 
 // fakeValkey is a Valkey add-on on the fake machines-api.
@@ -43,6 +63,8 @@ type fakeServices struct {
 	// valkeyGoneAtDestroy makes a destroy of a Valkey find it gone, as
 	// when another destroy took it between the list and the destroy.
 	valkeyGoneAtDestroy bool
+	// refuseValkey refuses every Valkey create and makes nothing.
+	refuseValkey bool
 }
 
 func (f *fakeMachines) ensureServices() {
@@ -66,7 +88,9 @@ func (f *fakeMachines) ListPostgres(context.Context) ([]machines.Postgres, error
 	f.ensureServices()
 	var out []machines.Postgres
 	for _, pg := range f.postgres {
-		out = append(out, pg.Postgres)
+		x := pg.Postgres
+		x.Status = pg.status()
+		out = append(out, x)
 	}
 	slices.SortFunc(out, func(x, y machines.Postgres) int { return strings.Compare(x.ID, y.ID) })
 	return out, nil
@@ -117,6 +141,9 @@ func (f *fakeMachines) DeletePostgres(_ context.Context, id string) error {
 	defer f.mu.Unlock()
 	f.ensureServices()
 	f.record("postgres destroy " + id)
+	if pg, ok := f.postgres[id]; ok && pg.viewOnly {
+		return notYours(id)
+	}
 	delete(f.postgres, id)
 	return nil
 }
@@ -128,6 +155,9 @@ func (f *fakeMachines) ListPostgresUsers(_ context.Context, id string) ([]machin
 	pg, ok := f.postgres[id]
 	if !ok {
 		return nil, refusal(http.StatusNotFound, "You have no managed service "+id+" on this platform.")
+	}
+	if pg.viewOnly {
+		return nil, notYours(id)
 	}
 	return append([]machines.PostgresUser{{Username: "fly-user", Role: "schema_admin"}}, pg.users...), nil
 }
@@ -189,6 +219,9 @@ func (f *fakeMachines) CreateValkey(_ context.Context, name, plan string) error 
 	defer f.mu.Unlock()
 	f.ensureServices()
 	f.record("valkey create " + name)
+	if f.refuseValkey {
+		return &machines.GraphQLError{Operation: "CreateAddOn", Message: "The name " + name + " is taken.", Code: "DENIED"}
+	}
 	if _, ok := f.valkey[name]; !ok {
 		f.valkey[name] = &fakeValkey{notReady: f.serviceDelay, failed: f.failService}
 	}

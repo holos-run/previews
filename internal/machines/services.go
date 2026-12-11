@@ -16,11 +16,10 @@ import (
 // add-on operations of fly redis.
 //
 // The client never asks for a password. It calls neither a user's
-// credentials nor an attach, and it decodes no field that carries one.
-// machines-api answers a GraphQL operation with a fixed set of fields,
-// whatever the query selects, so its answers about a ready Valkey carry the
-// URL with its password (publicUrl); the types below have no such field, so
-// that value is dropped at the decode and goes into no value, error or log.
+// credentials nor an attach, and its GraphQL queries select no field that
+// carries one (publicUrl, privateUrl, password), which machines-api then
+// leaves out of an add-on's answer. The types below have no such field
+// either.
 
 // The statuses of a managed Postgres, which fly mpg polls (fly-go
 // flaps.ManagedPostgresStatus*): ready, failed, and anything else while it
