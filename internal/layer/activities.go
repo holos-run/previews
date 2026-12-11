@@ -29,6 +29,9 @@ const (
 	ErrNotOnBranch = "CommitNotOnBranch"
 	// ErrSetupFailed is a line of the background saying a step failed.
 	ErrSetupFailed = "LayerSetupFailed"
+	// ErrNotReady is a layer that does not exist or is not marked ready,
+	// which no live app joins.
+	ErrNotReady = "LayerNotReady"
 )
 
 // MachinesAPI is what the activities call on machines-api.
@@ -166,6 +169,23 @@ func (a *Activities) ResolveImages(ctx context.Context, commit string) (map[stri
 		out[la.Image] = a.Images.Ref(la.Image, tag, d)
 	}
 	return out, nil
+}
+
+// ResolveImageInput is one fork image of a commit.
+type ResolveImageInput struct {
+	Name   string `json:"name"`
+	Commit string `json:"commit"`
+}
+
+// ResolveImage returns one fork image of a commit, pinned by digest. It
+// fails, to be retried, while the fork's workflow has not built it yet.
+func (a *Activities) ResolveImage(ctx context.Context, in ResolveImageInput) (string, error) {
+	tag := images.Tag(in.Commit)
+	d, err := a.Images.Resolve(ctx, in.Name, tag)
+	if err != nil {
+		return "", err
+	}
+	return a.Images.Ref(in.Name, tag, d), nil
 }
 
 // VerifyCommit refuses a commit that is on none of the fork's holos-*

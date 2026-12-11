@@ -42,7 +42,10 @@ type fakeMachines struct {
 	refuseCreate string
 	// onSetReady runs after a SetReady, for a race in a test.
 	onSetReady func(name string, ready bool)
-	now        func() time.Time
+	// onDestroy runs at a destroy, with the lock held, for a race in a
+	// test: it may change apps directly.
+	onDestroy func(name string)
+	now       func() time.Time
 	// destroyedAt is when the first destroy was asked, by now.
 	destroyedAt time.Time
 	// failDelete fails that many destroys of an app with a 503.
@@ -188,6 +191,9 @@ func (f *fakeMachines) DeleteApp(_ context.Context, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("destroy " + name)
+	if f.onDestroy != nil {
+		f.onDestroy(name)
+	}
 	if f.failDelete[name] > 0 {
 		f.failDelete[name]--
 		return refusal(http.StatusServiceUnavailable, "machines-api could not reach the cluster's Kubernetes API.")

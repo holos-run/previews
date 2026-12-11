@@ -26,7 +26,12 @@ type layerSuite struct {
 	m    *fakeMachines
 	img  *fakeImages
 	fly  *fakeFly
+	tmp  *fakeTemporal
 	acts *Activities
+	// onCancelLive runs when a retire cancels a running live deploy, as
+	// that deploy would act before it ends.
+	onCancelLive func()
+	cancels      []string
 }
 
 func TestLayerWorkflows(t *testing.T) { suite.Run(t, new(layerSuite)) }
@@ -36,8 +41,24 @@ func (s *layerSuite) SetupTest() {
 	s.m = newFakeMachines()
 	s.img = &fakeImages{}
 	s.fly = &fakeFly{m: s.m, failures: map[string]int{}}
-	s.acts = &Activities{Machines: s.m, Images: s.img, Source: fakeSource{}, Fly: s.fly, Tokens: fakeTokens{}, Mirror: &fakeMirror{}, Beat: time.Millisecond}
+	s.tmp = &fakeTemporal{}
+	s.cancels, s.onCancelLive = nil, nil
+	s.acts = &Activities{Machines: s.m, Images: s.img, Source: fakeSource{}, Fly: s.fly, Tokens: fakeTokens{}, Mirror: &fakeMirror{}, Temporal: s.tmp, Beat: time.Millisecond}
 	Register(s.env, s.acts)
+	// A retire cancels the layer's live deploy: Temporal answers that it
+	// does not know one that is not running.
+	s.env.OnRequestCancelExternalWorkflow(mock.Anything, mock.Anything, mock.Anything).Return(func(_, id, _ string) error {
+		s.m.mu.Lock()
+		s.cancels = append(s.cancels, id)
+		s.m.mu.Unlock()
+		if !s.tmp.cancel(id) {
+			return &temporal.UnknownExternalWorkflowExecutionError{}
+		}
+		if s.onCancelLive != nil {
+			s.onCancelLive()
+		}
+		return nil
+	}).Maybe()
 }
 
 func (s *layerSuite) TearDownTest() { s.env.AssertExpectations(s.T()) }
@@ -64,9 +85,17 @@ func (s *layerSuite) TestBuildHappyPath() {
 		LineIndexed + " 42 documents.",
 	}, res.Lines)
 
-	// The layer, its three apps in order, then the deploys in order.
-	s.Equal([]string{"create onyx-6fb7", "create onyx-6fb7-rustfs", "create onyx-6fb7-opensearch", "create onyx-6fb7-background"}, s.m.callsLike("create "))
-	s.Equal([]string{"onyx-6fb7-rustfs", "onyx-6fb7-opensearch", "onyx-6fb7-background"}, s.fly.deploys)
+	// The layer, its three apps in order, then the deploys in order, and
+	// the live app last, once the layer is ready.
+	s.Equal([]string{"create onyx-6fb7", "create onyx-6fb7-rustfs", "create onyx-6fb7-opensearch", "create onyx-6fb7-background", "create onyx-6fb7-live"}, s.m.callsLike("create "))
+	s.Equal([]string{"onyx-6fb7-rustfs", "onyx-6fb7-opensearch", "onyx-6fb7-background", "onyx-6fb7-live"}, s.fly.deploys)
+	s.Equal("onyx-6fb7-live", res.Live)
+	s.Empty(res.LiveError)
+	live := s.m.apps["onyx-6fb7-live"]
+	s.Equal(KindLive, live.kind)
+	s.Equal("onyx-6fb7", live.root)
+	s.True(live.client)
+	s.Equal("machines-api.test/onyx-6fb7-live:sha-"+commit, s.fly.images["onyx-6fb7-live"])
 	s.Equal(map[string]string{"schema": schema}, s.m.apps["onyx-6fb7"].params)
 	for _, la := range LayerApps {
 		a := s.m.apps["onyx-6fb7-"+la.Suffix]
@@ -106,8 +135,9 @@ func (s *layerSuite) TestBuildAgainIsIdempotent() {
 	env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: "onyx-6fb7"}).Return(nil)
 	env.ExecuteWorkflow(BuildLayerName, BuildInput{Schema: schema, Commit: commit})
 	s.NoError(env.GetWorkflowError())
-	s.Len(s.m.apps, 4)
+	s.Len(s.m.apps, 5)
 	s.Equal(2, s.fly.count("onyx-6fb7-background"))
+	s.Len(s.m.callsLike("create onyx-6fb7-live"), 2)
 	// The second deploy of the same image left the Machine as it was, so
 	// the build restarted it to read its lines from a new boot.
 	s.Equal([]string{"start onyx-6fb7-background"}, s.m.callsLike("start "))
@@ -403,4 +433,138 @@ func (s *layerSuite) TestWatchEndsWhenTheLayerIsRetiredByHand() {
 	s.env.ExecuteWorkflow(WatchLayerName, WatchInput{Layer: "onyx-1111", Poll: time.Minute})
 	s.NoError(s.env.GetWorkflowError())
 	s.Empty(s.m.callsLike("destroy "))
+}
+
+func (s *layerSuite) TestALiveDeployThatFailsFailsNoBuild() {
+	s.expectWatch("onyx-6fb7")
+	s.fly.failures["onyx-6fb7-live"] = 1000
+	s.env.ExecuteWorkflow(BuildLayerName, BuildInput{Schema: schema, Commit: commit})
+	s.NoError(s.env.GetWorkflowError())
+	var res BuildResult
+	s.NoError(s.env.GetWorkflowResult(&res))
+	s.Empty(res.Live)
+	s.Contains(res.LiveError, "deploy onyx-6fb7-live")
+	// The layer is ready all the same, for the poll to deploy it again.
+	s.Equal([]string{"ready onyx-6fb7 true"}, s.m.callsLike("ready "))
+}
+
+func (s *layerSuite) TestDeployLiveMovesTheLiveAppToANewCommit() {
+	s.builtLayer("onyx-6fb7", time.Now().Add(-time.Hour))
+	s.env.ExecuteWorkflow(DeployLiveName, DeployLiveInput{Layer: "onyx-6fb7", Commit: commit})
+	s.NoError(s.env.GetWorkflowError())
+	var res DeployLiveResult
+	s.NoError(s.env.GetWorkflowResult(&res))
+	s.Equal(DeployLiveResult{App: "onyx-6fb7-live", Commit: commit, Branch: "holos-2026-12-04",
+		Image: res.Image}, res)
+	s.Contains(res.Image, "ghcr.io/holos-run/onyx-backend:sha-"+commit+"@sha256:")
+	// Only the backend image, not the layer's.
+	s.Equal(1, s.img.resolves)
+
+	next := "1111111111111111111111111111111111111111"
+	env := s.NewTestWorkflowEnvironment()
+	Register(env, s.acts)
+	env.ExecuteWorkflow(DeployLiveName, DeployLiveInput{Layer: "onyx-6fb7", Commit: next})
+	s.NoError(env.GetWorkflowError())
+	// The same app, made once and deployed twice, now at the new commit.
+	s.Len(s.m.callsLike("create onyx-6fb7-live"), 2)
+	s.Equal(2, s.fly.count("onyx-6fb7-live"))
+	s.Equal("machines-api.test/onyx-6fb7-live:sha-"+next, s.fly.images["onyx-6fb7-live"])
+	// Nothing of the layer's own was deployed.
+	s.Equal(0, s.fly.count("onyx-6fb7-background"))
+}
+
+func (s *layerSuite) TestDeployLiveRefusesALayerThatIsNotReady() {
+	s.builtLayer("onyx-6fb7", time.Now().Add(-time.Hour))
+	s.m.apps["onyx-6fb7"].readyAt = nil
+	s.env.ExecuteWorkflow(DeployLiveName, DeployLiveInput{Layer: "onyx-6fb7", Commit: commit})
+	err := s.env.GetWorkflowError()
+	var ae *temporal.ApplicationError
+	s.True(errors.As(err, &ae) && ae.Type() == ErrNotReady, "%v", err)
+	s.Empty(s.m.callsLike("create "))
+	s.Empty(s.fly.deploys)
+}
+
+func (s *layerSuite) TestDeployLiveRefusesAnOffBranchCommit() {
+	s.builtLayer("onyx-6fb7", time.Now().Add(-time.Hour))
+	s.env.ExecuteWorkflow(DeployLiveName, DeployLiveInput{Layer: "onyx-6fb7", Commit: offBranch})
+	s.Error(s.env.GetWorkflowError())
+	s.Empty(s.m.callsLike("create "))
+}
+
+func (s *layerSuite) TestRetireDestroysTheLiveAppFirst() {
+	s.builtLayer("onyx-6fb7", time.Now())
+	s.m.apps["onyx-6fb7-live"] = &fakeApp{kind: KindLive, root: "onyx-6fb7", client: true, created: time.Now()}
+	s.env.ExecuteWorkflow(RetireLayerName, RetireInput{Layer: "onyx-6fb7"})
+	s.NoError(s.env.GetWorkflowError())
+	destroys := s.m.callsLike("destroy ")
+	s.Equal("destroy onyx-6fb7-live", destroys[0])
+	s.Equal("destroy onyx-6fb7", destroys[len(destroys)-1])
+	s.Empty(s.m.apps)
+}
+
+func (s *layerSuite) TestWatchRetiresAnOldLayerWithItsLiveApp() {
+	old := time.Now().Add(-48 * time.Hour)
+	s.builtLayer("onyx-1111", old)
+	s.builtLayer("onyx-2222", old.Add(24*time.Hour))
+	// The live apps are the client's: they keep no layer in use.
+	s.m.apps["onyx-1111-live"] = &fakeApp{kind: KindLive, root: "onyx-1111", client: true, created: old}
+	s.m.apps["onyx-2222-live"] = &fakeApp{kind: KindLive, root: "onyx-2222", client: true, created: old}
+	s.env.ExecuteWorkflow(WatchLayerName, WatchInput{Layer: "onyx-1111", Poll: time.Minute, Grace: 2 * time.Minute})
+	s.NoError(s.env.GetWorkflowError())
+	s.False(s.m.exists("onyx-1111"))
+	s.False(s.m.exists("onyx-1111-live"))
+	s.True(s.m.exists("onyx-2222-live"))
+}
+
+func (s *layerSuite) TestBuildCancelledDuringItsLiveDeployIsCancelled() {
+	s.expectWatch("onyx-6fb7")
+	// The live deploy runs long, and the build is cancelled meanwhile.
+	s.env.OnWorkflow(DeployLiveName, mock.Anything, DeployLiveInput{Layer: "onyx-6fb7", Commit: commit}).Return(
+		func(ctx workflow.Context, _ DeployLiveInput) (DeployLiveResult, error) {
+			err := workflow.Sleep(ctx, 2*time.Hour)
+			return DeployLiveResult{}, err
+		}).Once()
+	s.env.RegisterDelayedCallback(func() { s.env.CancelWorkflow() }, time.Hour)
+	s.env.ExecuteWorkflow(BuildLayerName, BuildInput{Schema: schema, Commit: commit})
+	s.True(s.env.IsWorkflowCompleted())
+	err := s.env.GetWorkflowError()
+	s.True(temporal.IsCanceledError(err), "%v", err)
+}
+
+func (s *layerSuite) TestRetireCancelsARunningLiveDeploy() {
+	s.builtLayer("onyx-6fb7", time.Now())
+	s.tmp.put(DeployLiveWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, time.Time{}, commit)
+	// The deploy, past its ready check, made the live app before it
+	// ended, after the retire's first reads.
+	s.onCancelLive = func() {
+		s.m.mu.Lock()
+		defer s.m.mu.Unlock()
+		s.m.apps["onyx-6fb7-live"] = &fakeApp{kind: KindLive, root: "onyx-6fb7", client: true, created: time.Now()}
+	}
+	s.env.ExecuteWorkflow(RetireLayerName, RetireInput{Layer: "onyx-6fb7"})
+	s.NoError(s.env.GetWorkflowError())
+	s.Equal([]string{DeployLiveWorkflowID("onyx-6fb7")}, s.cancels)
+	destroys := s.m.callsLike("destroy ")
+	s.Equal("destroy onyx-6fb7-live", destroys[0])
+	s.Equal("destroy onyx-6fb7", destroys[len(destroys)-1])
+	s.Empty(s.m.apps)
+}
+
+func (s *layerSuite) TestRetireDestroysAnAppMadeWhileItDestroys() {
+	s.builtLayer("onyx-6fb7", time.Now())
+	// The live app appears while the retire destroys the layer's apps, as
+	// by a deploy the cancel did not reach in time.
+	s.m.onDestroy = func(name string) {
+		if name == "onyx-6fb7-background" {
+			s.m.apps["onyx-6fb7-live"] = &fakeApp{kind: KindLive, root: "onyx-6fb7", client: true, created: time.Now()}
+		}
+	}
+	s.env.ExecuteWorkflow(RetireLayerName, RetireInput{Layer: "onyx-6fb7"})
+	s.NoError(s.env.GetWorkflowError())
+	destroys := s.m.callsLike("destroy ")
+	s.Equal([]string{"destroy onyx-6fb7-live", "destroy onyx-6fb7"}, destroys[len(destroys)-2:])
+	s.Empty(s.m.apps)
+	// No live deploy ran, so none was cancelled; the request was answered
+	// with Temporal's not-found.
+	s.Equal([]string{DeployLiveWorkflowID("onyx-6fb7")}, s.cancels)
 }

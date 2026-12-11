@@ -11,7 +11,8 @@ import (
 // watch runs for the layer's life, so it moves to the current version at its
 // next task (auto-upgrade): its code must stay replay-compatible, and it
 // continues as new every watchRounds reads. The poll, which the Schedule
-// poll-schema starts, is short and pinned.
+// poll-schema starts, and the live deploy, which the build and the poll
+// start, are short and pinned.
 func Register(w worker.Registry, acts *Activities) {
 	w.RegisterWorkflowWithOptions(BuildLayer, workflow.RegisterOptions{
 		Name: BuildLayerName, VersioningBehavior: workflow.VersioningBehaviorPinned,
@@ -21,6 +22,9 @@ func Register(w worker.Registry, acts *Activities) {
 	})
 	w.RegisterWorkflowWithOptions(WatchLayer, workflow.RegisterOptions{
 		Name: WatchLayerName, VersioningBehavior: workflow.VersioningBehaviorAutoUpgrade,
+	})
+	w.RegisterWorkflowWithOptions(DeployLive, workflow.RegisterOptions{
+		Name: DeployLiveName, VersioningBehavior: workflow.VersioningBehaviorPinned,
 	})
 	w.RegisterWorkflowWithOptions(PollSchema, workflow.RegisterOptions{
 		Name: PollSchemaName, VersioningBehavior: workflow.VersioningBehaviorPinned,

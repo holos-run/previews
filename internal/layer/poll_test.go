@@ -98,6 +98,19 @@ func (f *fakeTemporal) DescribeWorkflowExecution(_ context.Context, id, _ string
 	return r, nil
 }
 
+// cancel asks the running run of id to cancel, as Temporal does, and
+// reports whether one ran.
+func (f *fakeTemporal) cancel(id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, ok := f.runs[id]
+	if !ok || r.WorkflowExecutionInfo.Status != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		return false
+	}
+	r.WorkflowExecutionInfo.Status = enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED
+	return true
+}
+
 // put records a run of id, closed at closed unless it runs, started by
 // the poll for commit when commit is set.
 func (f *fakeTemporal) put(id string, status enumspb.WorkflowExecutionStatus, closed time.Time, commit string) {
@@ -172,13 +185,110 @@ func (s *pollSuite) TestNewHeadWithNoLayerStartsABuild() {
 	s.Equal("it has no layer", res.Reason)
 }
 
-func (s *pollSuite) TestReadyLayerNeedsNothing() {
+// expectLive expects the poll to start the live deploy of onyx-6fb7 at
+// the head.
+func (s *pollSuite) expectLive() {
+	s.env.OnWorkflow(DeployLiveName, mock.Anything, DeployLiveInput{Layer: "onyx-6fb7", Commit: commit}).Return(DeployLiveResult{}, nil).Once()
+}
+
+// expectWatch stands in for the watch the poll starts for a ready layer
+// with none running in the test's Temporal.
+func (s *pollSuite) expectWatch(layer string) {
+	s.env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: layer}).Return(nil).Once()
+}
+
+// liveApp is the live app of a ready layer.
+func (s *pollSuite) liveApp(layer string) {
+	s.m.apps[AppName(layer, Live)] = &fakeApp{kind: KindLive, root: layer, client: true, created: s.now.Add(-time.Hour)}
+}
+
+func (s *pollSuite) TestReadyLayerWithNoLiveAppGetsOne() {
 	s.readyLayer("onyx-6fb7")
-	// No watch runs for it in the test's Temporal, so the poll starts one.
-	s.env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: "onyx-6fb7"}).Return(nil).Once()
+	s.expectWatch("onyx-6fb7")
+	s.expectLive()
 	res := s.poll()
 	s.False(res.Started)
 	s.Equal("it is ready", res.Reason)
+	s.True(res.LiveStarted)
+	s.Equal("it has no live app", res.LiveReason)
+}
+
+func (s *pollSuite) TestLiveAppAtTheHeadNeedsNothing() {
+	s.readyLayer("onyx-6fb7")
+	s.liveApp("onyx-6fb7")
+	s.expectWatch("onyx-6fb7")
+	s.tmp.put(DeployLiveWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, s.now.Add(-time.Hour), commit)
+	res := s.poll()
+	s.False(res.Started)
+	s.False(res.LiveStarted)
+	s.Equal("its live app runs the head", res.LiveReason)
+}
+
+func (s *pollSuite) TestAHeadThatKeepsItsSchemaMovesTheLiveApp() {
+	s.readyLayer("onyx-6fb7")
+	s.liveApp("onyx-6fb7")
+	s.expectWatch("onyx-6fb7")
+	s.expectLive()
+	older := strings.Repeat("b", 40)
+	s.tmp.put(BuildWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, s.now.Add(-2*time.Hour), older)
+	s.tmp.put(DeployLiveWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, s.now.Add(-time.Hour), older)
+	res := s.poll()
+	// No build: the schema is the same. The live app moves to the head.
+	s.False(res.Started)
+	s.True(res.LiveStarted)
+	s.Equal("its live app runs commit "+older, res.LiveReason)
+}
+
+func (s *pollSuite) TestAFailedLiveDeployIsRetriedAfter20Minutes() {
+	s.readyLayer("onyx-6fb7")
+	s.liveApp("onyx-6fb7")
+	s.expectWatch("onyx-6fb7")
+	s.tmp.put(DeployLiveWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, s.now.Add(-10*time.Minute), commit)
+	res := s.poll()
+	s.False(res.LiveStarted)
+	s.Equal("its last live deploy failed; started again after 2026-12-06T12:10:00Z", res.LiveReason)
+
+	// 30 minutes after it failed, the next poll starts it again.
+	env := s.NewTestWorkflowEnvironment()
+	env.SetStartTime(s.now)
+	Register(env, s.acts)
+	env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: "onyx-6fb7"}).Return(nil).Once()
+	env.OnWorkflow(DeployLiveName, mock.Anything, DeployLiveInput{Layer: "onyx-6fb7", Commit: commit}).Return(DeployLiveResult{}, nil).Once()
+	s.tmp.put(DeployLiveWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, s.now.Add(-30*time.Minute), commit)
+	env.ExecuteWorkflow(PollSchemaName, PollInput{})
+	s.NoError(env.GetWorkflowError())
+	var again PollResult
+	s.NoError(env.GetWorkflowResult(&again))
+	s.True(again.LiveStarted)
+	s.Equal("its last live deploy failed more than 20m0s ago", again.LiveReason)
+	env.AssertExpectations(s.T())
+}
+
+func (s *pollSuite) TestARunningLiveDeployIsLeftAlone() {
+	s.readyLayer("onyx-6fb7")
+	s.expectWatch("onyx-6fb7")
+	s.tmp.put(DeployLiveWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, time.Time{}, strings.Repeat("b", 40))
+	res := s.poll()
+	s.False(res.LiveStarted)
+	s.Equal("its live deploy is running", res.LiveReason)
+}
+
+func (s *pollSuite) TestALiveDeployStartedByHandMeanwhileIsKept() {
+	s.readyLayer("onyx-6fb7")
+	s.expectWatch("onyx-6fb7")
+	// The poll runs under the live deploy's ID, so its start meets a
+	// running workflow, as one started by hand between its read and start.
+	s.env.SetStartWorkflowOptions(client.StartWorkflowOptions{ID: DeployLiveWorkflowID("onyx-6fb7")})
+	res := s.poll()
+	s.False(res.LiveStarted)
+	s.Equal("its live deploy was started by someone else", res.LiveReason)
+}
+
+func (s *pollSuite) TestALayerBeingBuiltGetsNoLiveDeploy() {
+	s.tmp.put(BuildWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, time.Time{}, commit)
+	res := s.poll()
+	s.False(res.LiveStarted)
+	s.Empty(res.LiveReason)
 }
 
 func (s *pollSuite) TestRunningBuildIsLeftAlone() {
@@ -318,9 +428,11 @@ func (s *pollSuite) TestEachReadyLayerGetsItsWatch() {
 	s.m.apps["onyx-1111-rustfs"] = &fakeApp{kind: KindLayerApp, root: "onyx-1111", client: true}
 	s.env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: "onyx-1111"}).Return(nil).Once()
 	s.env.OnWorkflow(WatchLayerName, mock.Anything, WatchInput{Layer: "onyx-6fb7"}).Return(nil).Once()
+	s.expectLive()
 	res := s.poll()
 	s.Equal([]string{"onyx-1111", "onyx-6fb7"}, res.Watches)
 	s.False(res.Started)
+	s.True(res.LiveStarted)
 }
 
 func TestFindHeadReadsATarballOncePerCommit(t *testing.T) {
@@ -341,6 +453,48 @@ func TestFindHeadReadsATarballOncePerCommit(t *testing.T) {
 	}
 	if fork.tips != 3 || fork.fetches != 1 {
 		t.Fatalf("tips %d fetches %d", fork.tips, fork.fetches)
+	}
+}
+
+func TestDecideLive(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	head := Head{Commit: commit, Schema: schema}
+	older := strings.Repeat("b", 40)
+	ready := LayerSet{Exists: true, Ready: true}
+	withLive := LayerSet{Exists: true, Ready: true, LayerApps: []string{"onyx-6fb7-background", "onyx-6fb7-live"}}
+	run := func(st WorkflowState) LayerWorkflows { return LayerWorkflows{Live: st} }
+	done := func(c string) WorkflowState {
+		return WorkflowState{Exists: true, CloseTime: now.Add(-time.Hour), Commit: c}
+	}
+	failed := func(c string, ago time.Duration) WorkflowState {
+		return WorkflowState{Exists: true, Failed: true, CloseTime: now.Add(-ago), Commit: c}
+	}
+	for _, tc := range []struct {
+		name  string
+		ls    LayerSet
+		wf    LayerWorkflows
+		start bool
+	}{
+		{"no layer", LayerSet{}, LayerWorkflows{}, false},
+		{"not ready", LayerSet{Exists: true}, LayerWorkflows{}, false},
+		{"no live app", ready, LayerWorkflows{}, true},
+		{"live app, no record", withLive, LayerWorkflows{}, true},
+		{"at the head", withLive, run(done(commit)), false},
+		{"at an older commit", withLive, run(done(older)), true},
+		{"gone since its deploy", ready, run(done(commit)), true},
+		{"no commit in the memo", withLive, run(done("")), true},
+		{"running", withLive, run(WorkflowState{Exists: true, Running: true}), false},
+		{"build running", withLive, LayerWorkflows{Build: WorkflowState{Exists: true, Running: true}}, false},
+		{"retire running", withLive, LayerWorkflows{Retire: WorkflowState{Exists: true, Running: true}}, false},
+		{"failed for the head an hour ago", withLive, run(failed(commit, time.Hour)), false},
+		{"failed for the head 7 hours ago", withLive, run(failed(commit, 7*time.Hour)), true},
+		{"failed for an older commit", withLive, run(failed(older, time.Minute)), true},
+		{"stopped by a person", withLive, run(WorkflowState{Exists: true, Stopped: true, Commit: commit}), false},
+		{"stopped, for an older commit", withLive, run(WorkflowState{Exists: true, Stopped: true, Commit: older}), true},
+	} {
+		if start, why := decideLive("onyx-6fb7", tc.ls, tc.wf, head, now, 6*time.Hour); start != tc.start {
+			t.Errorf("%s: start %v (%s)", tc.name, start, why)
+		}
 	}
 }
 
@@ -476,6 +630,7 @@ func TestDescribeLayerWorkflowsReadsTheMemo(t *testing.T) {
 	tmp := &fakeTemporal{}
 	closed := time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC)
 	tmp.put(BuildWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, closed, commit)
+	tmp.put(DeployLiveWorkflowID("onyx-6fb7"), enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, closed, commit)
 	acts := &Activities{Temporal: tmp}
 	env.RegisterActivity(acts)
 	v, err := env.ExecuteActivity(acts.DescribeLayerWorkflows, "onyx-6fb7")
@@ -488,6 +643,9 @@ func TestDescribeLayerWorkflowsReadsTheMemo(t *testing.T) {
 	}
 	want := LayerWorkflows{Build: WorkflowState{Exists: true, Failed: true, CloseTime: closed, Commit: commit}}
 	if !wf.Build.CloseTime.Equal(closed) || wf.Build.Commit != commit || !wf.Build.Failed || wf.Retire.Exists {
+		t.Fatalf("got %+v, want %+v", wf, want)
+	}
+	if !wf.Live.Exists || wf.Live.Running || wf.Live.Failed || wf.Live.Commit != commit {
 		t.Fatalf("got %+v, want %+v", wf, want)
 	}
 }

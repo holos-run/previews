@@ -99,6 +99,12 @@ type BuildResult struct {
 	Images map[string]string `json:"images"`
 	// Lines are the background's lines the build waited for.
 	Lines []string `json:"lines"`
+	// Live is the layer's live app the build deployed at its commit, and
+	// LiveError why its deploy failed, which fails no build: the layer is
+	// ready, and the poll starts the live deploy again once
+	// PollInput.RetryLiveFailedAfter, 20 minutes by default, has passed.
+	Live      string `json:"live,omitempty"`
+	LiveError string `json:"live_error,omitempty"`
 }
 
 // BuildLayer builds a persistence layer for a schema revision, started by
@@ -123,6 +129,11 @@ type BuildResult struct {
 //  6. Mark the layer ready, so fly kinds show onyx-app lists it.
 //  7. Start the layer's watch, which retires it once a newer layer is
 //     ready and its last preview is gone.
+//  8. Deploy the layer's live app, <layer>-live, at the commit
+//     (DeployLive), as a child under the layer's live deploy ID. Its
+//     failure is logged and returned in the result, and fails no build:
+//     the poll starts it again 20 minutes later. A cancel of the build
+//     during this step cancels the build.
 func BuildLayer(ctx workflow.Context, in BuildInput) (out BuildResult, err error) {
 	if err := in.Validate(); err != nil {
 		return BuildResult{}, temporal.NewNonRetryableApplicationError(err.Error(), "InvalidInput", nil)
@@ -242,6 +253,24 @@ func BuildLayer(ctx workflow.Context, in BuildInput) (out BuildResult, err error
 	if err := startWatch(ctx, layer); err != nil {
 		return out, err
 	}
+	// 8.
+	live, lerr := deployLive(ctx, layer, in.Commit)
+	switch {
+	case ctx.Err() != nil:
+		// The build was cancelled during its live deploy, which the cancel
+		// reached too: the build ends cancelled, as a person asked, not
+		// with the cancel recorded as the live deploy's failure.
+		return out, ctx.Err()
+	case lerr != nil && temporal.IsCanceledError(lerr):
+		return out, lerr
+	case lerr != nil:
+		log.Error("the live app was not deployed; the poll starts its deploy again after RetryLiveFailedAfter", "layer", layer, "error", lerr)
+		out.LiveError = lerr.Error()
+	case live != nil:
+		out.Live = live.App
+	default:
+		log.Info("a live deploy of the layer is already running", "layer", layer)
+	}
 	return out, nil
 }
 
@@ -312,7 +341,10 @@ type RetireResult struct {
 // destroys nothing then: machines-api would refuse the layer's own destroy
 // too (sets-of-related-claims), but the layer's apps, which previews
 // reach, would be gone. Otherwise it closes the layer to joins, looks
-// again, destroys the three layer apps, then the record.
+// again, cancels the layer's live deploy and waits for it to end, so that
+// none makes the live app after the retire's read, destroys the layer's
+// own apps, its live app first, reads the layer once more for an app made
+// meanwhile, then destroys the record.
 func RetireLayer(ctx workflow.Context, in RetireInput) (RetireResult, error) {
 	var out RetireResult
 	layer := in.Layer
@@ -342,6 +374,14 @@ func RetireLayer(ctx workflow.Context, in RetireInput) (RetireResult, error) {
 		}
 		return out, errHasMembers(layer, ls.Members)
 	}
+	// A live deploy that passed its ready check before the close may still
+	// create the live app: cancelled, waited for, and the layer read again.
+	if err := stopLiveDeploy(ctx, layer); err != nil {
+		return out, err
+	}
+	if err := workflow.ExecuteActivity(quick(ctx), a.GetLayer, layer).Get(ctx, &ls); err != nil {
+		return out, err
+	}
 	destroy := func(app string, attempts int32) error {
 		dctx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 			StartToCloseTimeout: 2 * time.Minute,
@@ -358,7 +398,21 @@ func RetireLayer(ctx workflow.Context, in RetireInput) (RetireResult, error) {
 		out.Destroyed = append(out.Destroyed, app)
 		return nil
 	}
-	for _, app := range ls.LayerApps {
+	for _, app := range liveFirst(layer, ls.LayerApps) {
+		if err := destroy(app, 10); err != nil {
+			return out, err
+		}
+	}
+	// Read again just before the record: an app of the client's made
+	// since the read above would have machines-api refuse the record's
+	// destroy.
+	if err := workflow.ExecuteActivity(quick(ctx), a.GetLayer, layer).Get(ctx, &ls); err != nil {
+		return out, err
+	}
+	if !ls.Exists {
+		return out, nil
+	}
+	for _, app := range liveFirst(layer, ls.LayerApps) {
 		if err := destroy(app, 10); err != nil {
 			return out, err
 		}
@@ -367,6 +421,37 @@ func RetireLayer(ctx workflow.Context, in RetireInput) (RetireResult, error) {
 		return out, err
 	}
 	return out, nil
+}
+
+// liveFirst orders a layer's own apps with its live app first, the one
+// app that serves people, then the apps that serve it.
+func liveFirst(layer string, apps []string) []string {
+	live := AppName(layer, Live)
+	out := make([]string, 0, len(apps))
+	for _, app := range apps {
+		if app == live {
+			out = append([]string{app}, out...)
+		} else {
+			out = append(out, app)
+		}
+	}
+	return out
+}
+
+// stopLiveDeploy asks the layer's live deploy, if one runs, to cancel, and
+// waits until no run of it is running. A deploy that is not found, or has
+// closed, is not an error.
+func stopLiveDeploy(ctx workflow.Context, layer string) error {
+	id := DeployLiveWorkflowID(layer)
+	err := workflow.RequestCancelExternalWorkflow(ctx, id, "").Get(ctx, nil)
+	var unknown *temporal.UnknownExternalWorkflowExecutionError
+	if err != nil && !errors.As(err, &unknown) {
+		return fmt.Errorf("cancel the live deploy %s: %w", id, err)
+	}
+	if err := workflow.ExecuteActivity(polling(ctx, 10*time.Second, 30*time.Minute), a.CheckWorkflowDone, id).Get(ctx, nil); err != nil {
+		return fmt.Errorf("wait for the live deploy %s to end: %w", id, err)
+	}
+	return nil
 }
 
 // WatchInput starts or continues WatchLayer.
