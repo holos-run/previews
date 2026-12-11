@@ -198,15 +198,18 @@ type WorkflowState struct {
 	Commit string `json:"commit,omitempty"`
 }
 
-// LayerWorkflows are the latest build and retire of a layer.
+// LayerWorkflows are the latest build, retire and live deploy of a layer.
 type LayerWorkflows struct {
 	Build  WorkflowState `json:"build"`
 	Retire WorkflowState `json:"retire"`
+	// Live is the layer's last live deploy, whose memo names the commit
+	// it deployed.
+	Live WorkflowState `json:"live"`
 }
 
-// DescribeLayerWorkflows reads the latest runs of the layer's build and
-// retire. A run older than the namespace's retention, 3 days, is not
-// found.
+// DescribeLayerWorkflows reads the latest runs of the layer's build,
+// retire and live deploy. A run older than the namespace's retention, 3
+// days, is not found.
 func (a *Activities) DescribeLayerWorkflows(ctx context.Context, layer string) (LayerWorkflows, error) {
 	var out LayerWorkflows
 	var err error
@@ -214,6 +217,9 @@ func (a *Activities) DescribeLayerWorkflows(ctx context.Context, layer string) (
 		return out, err
 	}
 	if out.Retire, err = a.describe(ctx, RetireWorkflowID(layer)); err != nil {
+		return out, err
+	}
+	if out.Live, err = a.describe(ctx, DeployLiveWorkflowID(layer)); err != nil {
 		return out, err
 	}
 	return out, nil
@@ -266,6 +272,10 @@ type PollResult struct {
 	// Watches are the ready layers whose watch the poll started, which
 	// had none.
 	Watches []string `json:"watches,omitempty"`
+	// LiveStarted is whether the poll started the live deploy of the
+	// head's ready layer at the head, and LiveReason why or why not.
+	LiveStarted bool   `json:"live_started,omitempty"`
+	LiveReason  string `json:"live_reason,omitempty"`
 }
 
 // decide says whether to start the head's build, and why.
@@ -321,8 +331,10 @@ func decide(ls LayerSet, wf LayerWorkflows, head Head, now time.Time, retryAfter
 
 // PollSchema is the poll the Schedule poll-schema starts: it builds a
 // layer for the alembic head of the fork's default branch when there is
-// none, and makes sure each ready layer has its watch, which retires an
-// older layer once it has no members. It never retires anything itself.
+// none, keeps the live app of the head's ready layer at the head
+// (decideLive), and makes sure each ready layer has its watch, which
+// retires an older layer once it has no members. It never retires
+// anything itself.
 func PollSchema(ctx workflow.Context, in PollInput) (PollResult, error) {
 	retryAfter := in.RetryFailedAfter
 	if retryAfter <= 0 {
@@ -385,6 +397,13 @@ func PollSchema(ctx workflow.Context, in PollInput) (PollResult, error) {
 	out.Reason = why
 	if !start {
 		log.Info("no build", "layer", out.Layer, "head", out.Head, "reason", why)
+		if ls.Exists && ls.Ready {
+			// The head moved and its schema did not, or the layer has no
+			// live app yet: the live app is deployed in place of a build.
+			if err := pollLive(ctx, &out, ls, wf, retryAfter); err != nil {
+				return out, err
+			}
+		}
 		return out, nil
 	}
 	cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
@@ -406,6 +425,31 @@ func PollSchema(ctx workflow.Context, in PollInput) (PollResult, error) {
 	out.Started = true
 	log.Info("build started", "layer", out.Layer, "head", out.Head, "reason", why, "run", started.RunID)
 	return out, nil
+}
+
+// pollLive starts the live deploy of the head's ready layer at the head
+// when decideLive says so.
+func pollLive(ctx workflow.Context, out *PollResult, ls LayerSet, wf LayerWorkflows, retryAfter time.Duration) error {
+	log := workflow.GetLogger(ctx)
+	start, why := decideLive(out.Layer, ls, wf, out.Head, workflow.Now(ctx), retryAfter)
+	out.LiveReason = why
+	if !start {
+		log.Info("no live deploy", "layer", out.Layer, "head", out.Head, "reason", why)
+		return nil
+	}
+	in := DeployLiveInput{Layer: out.Layer, Commit: out.Head.Commit}
+	var started workflow.Execution
+	err := workflow.ExecuteChildWorkflow(liveChild(ctx, out.Layer, in.Commit), DeployLive, in).GetChildWorkflowExecution().Get(ctx, &started)
+	switch {
+	case alreadyStarted(err):
+		out.LiveReason = "its live deploy was started by someone else"
+		return nil
+	case err != nil:
+		return fmt.Errorf("start the live deploy of %s: %w", out.Layer, err)
+	}
+	out.LiveStarted = true
+	log.Info("live deploy started", "layer", out.Layer, "head", out.Head, "reason", why, "run", started.RunID)
+	return nil
 }
 
 // ensureWatch starts the layer's watch unless one runs, and reports

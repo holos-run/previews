@@ -99,6 +99,11 @@ type BuildResult struct {
 	Images map[string]string `json:"images"`
 	// Lines are the background's lines the build waited for.
 	Lines []string `json:"lines"`
+	// Live is the layer's live app the build deployed at its commit, and
+	// LiveError why its deploy failed, which fails no build: the layer is
+	// ready, and the poll deploys the live app again.
+	Live      string `json:"live,omitempty"`
+	LiveError string `json:"live_error,omitempty"`
 }
 
 // BuildLayer builds a persistence layer for a schema revision, started by
@@ -123,6 +128,9 @@ type BuildResult struct {
 //  6. Mark the layer ready, so fly kinds show onyx-app lists it.
 //  7. Start the layer's watch, which retires it once a newer layer is
 //     ready and its last preview is gone.
+//  8. Deploy the layer's live app, <layer>-live, at the commit
+//     (DeployLive), as a child under the layer's live deploy ID. Its
+//     failure is logged and returned in the result, and fails no build.
 func BuildLayer(ctx workflow.Context, in BuildInput) (out BuildResult, err error) {
 	if err := in.Validate(); err != nil {
 		return BuildResult{}, temporal.NewNonRetryableApplicationError(err.Error(), "InvalidInput", nil)
@@ -242,6 +250,17 @@ func BuildLayer(ctx workflow.Context, in BuildInput) (out BuildResult, err error
 	if err := startWatch(ctx, layer); err != nil {
 		return out, err
 	}
+	// 8.
+	live, lerr := deployLive(ctx, layer, in.Commit)
+	switch {
+	case lerr != nil:
+		log.Error("the live app was not deployed; the poll deploys it again", "layer", layer, "error", lerr)
+		out.LiveError = lerr.Error()
+	case live != nil:
+		out.Live = live.App
+	default:
+		log.Info("a live deploy of the layer is already running", "layer", layer)
+	}
 	return out, nil
 }
 
@@ -312,7 +331,8 @@ type RetireResult struct {
 // destroys nothing then: machines-api would refuse the layer's own destroy
 // too (sets-of-related-claims), but the layer's apps, which previews
 // reach, would be gone. Otherwise it closes the layer to joins, looks
-// again, destroys the three layer apps, then the record.
+// again, destroys the layer's own apps, its live app first, then the
+// record.
 func RetireLayer(ctx workflow.Context, in RetireInput) (RetireResult, error) {
 	var out RetireResult
 	layer := in.Layer
@@ -358,7 +378,18 @@ func RetireLayer(ctx workflow.Context, in RetireInput) (RetireResult, error) {
 		out.Destroyed = append(out.Destroyed, app)
 		return nil
 	}
+	// The live app first, the layer's one app that serves people, then
+	// the apps that serve it.
+	live := AppName(layer, Live)
+	apps := make([]string, 0, len(ls.LayerApps))
 	for _, app := range ls.LayerApps {
+		if app == live {
+			apps = append([]string{app}, apps...)
+		} else {
+			apps = append(apps, app)
+		}
+	}
+	for _, app := range apps {
 		if err := destroy(app, 10); err != nil {
 			return out, err
 		}

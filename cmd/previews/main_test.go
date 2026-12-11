@@ -107,3 +107,28 @@ func TestPollSchema(t *testing.T) {
 		t.Fatalf("input %#v", f.args[0])
 	}
 }
+
+func TestDeployLive(t *testing.T) {
+	f := withFake(t)
+	sha := strings.Repeat("b", 40)
+	if err := run(context.Background(), []string{"deploy-live", "--layer", "onyx-6fb7", "--commit", sha}, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if f.opts.ID != "deploy-live-onyx-6fb7" || f.wf != layer.DeployLiveName {
+		t.Fatalf("started %+v %v", f.opts, f.wf)
+	}
+	if f.opts.WorkflowIDConflictPolicy != enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING {
+		t.Fatal("a second start must attach to the running deploy")
+	}
+	if in := f.args[0].(layer.DeployLiveInput); in.Layer != "onyx-6fb7" || in.Commit != sha {
+		t.Fatalf("input %+v", in)
+	}
+	// The poll reads the live app's commit from the memo.
+	if f.opts.Memo[layer.MemoCommit] != sha {
+		t.Fatalf("memo %v", f.opts.Memo)
+	}
+	f = withFake(t)
+	if err := run(context.Background(), []string{"deploy-live", "--layer", "onyx-6fb7", "--commit", "main"}, &bytes.Buffer{}); err == nil || f.wf != nil {
+		t.Fatalf("want a refusal before any start, got %v", err)
+	}
+}

@@ -4,8 +4,11 @@ Temporal workflows that build and retire the **persistence layers** of Onyx
 preview environments on Holos. A layer is one Onyx schema revision's shared
 data: an `onyx-root` app on marina (CloudNativePG and Valkey) and
 three apps of kind `onyx-data` that join it, `<layer>-rustfs`,
-`<layer>-opensearch` and `<layer>-background`. Developers make previews that
-join a layer with fly itself:
+`<layer>-opensearch` and `<layer>-background`. Each layer also has one
+**live app**, `<layer>-live` of kind `onyx-live`: Onyx at the head of the
+fork's default branch, the version the previews come from, which the
+workflows deploy and keep there. Developers make previews that join a layer
+with fly itself:
 
 ```sh
 fly kinds show onyx-app      # lists the ready layers
@@ -89,6 +92,51 @@ done.
 6. Mark the layer ready (`PUT /v1/apps/<layer>/set/ready`), so
    `fly kinds show onyx-app` lists it and people may join it.
 7. Start the layer's watch, `watch-<layer>`.
+8. Deploy the layer's live app at the commit, `DeployLive` (below), as a
+   child under `deploy-live-<layer>`. A live deploy that fails is logged
+   and named in the result's `live_error`, and fails no build: the layer
+   is ready, and the next poll deploys the live app again.
+
+## The live app
+
+`DeployLive` keeps one live Onyx app on a ready layer, `<layer>-live` (today
+`onyx-6fb7-live`), at a commit of the fork, so the demo shows the version
+the previews come from beside them. The previews-worker client creates and
+deploys it, not a person: people make `onyx-app`, and machines-api lets a
+kind be created by people or by the clients its AppKind names, never both,
+so the live app has a kind of its own, `onyx-live`, which holos-run/distro
+registers beside `onyx-app` with the same Machines, registries and
+credential, created by `previews-worker` alone. A client's app counts
+toward no member's cap, so a run of the demo still makes its 3 previews.
+
+1. Check the commit is on one of the fork's `holos-*` branches.
+2. Refuse a layer that does not exist or is not marked ready
+   (`LayerNotReady`).
+3. Create `<layer>-live` of kind `onyx-live`, joined to the layer, and wait
+   for its record.
+4. Find the fork's `onyx-backend` image of the commit, waiting while it
+   builds.
+5. Copy it into the app's own repository through the registry front, as
+   step 4 of the build does for the background, and `fly deploy --image` it
+   from `backend/` with the fork's `deployment/fly/fly.preview.toml` at the
+   commit. The live app runs as a preview does: one Machine, asleep when
+   idle and woken by a request. A deploy that leaves it asleep is not
+   restarted; its next request wakes it on the new version.
+
+A live deploy runs under the ID `deploy-live-<layer>`, so a second start
+attaches to a running one, and carries the commit in its memo
+(`commit`). That memo is how the poll knows what the live app runs: the
+commit of the layer's last live deploy that completed. The people of the
+creator client's project in holos-run/distro open it as they open the
+layer's other members. The layer's retire destroys the live
+app first, then the layer's own apps; the live app is the client's, so it
+keeps no layer from being retired.
+
+Deploy it by hand, as the starter:
+
+```sh
+go run ./cmd/previews deploy-live --layer onyx-6fb7 --commit <fork sha> --wait
+```
 
 ### Why the worker never builds, migrates or calls Onyx
 
@@ -149,6 +197,22 @@ was down are not run in a burst. Each poll:
      so does a failed build whose memo names no commit;
    - the last build completed but the layer is not ready, as a retire
      left it part way: the watch, or a person, sees to it.
+5. When the head's layer is ready, so no build starts, reads the layer's
+   last live deploy, `deploy-live-<layer>`, and starts `DeployLive` at the
+   head unless:
+   - a retire, a build or a live deploy of the layer is running, so a live
+     deploy never runs beside a build of its layer;
+   - the last live deploy completed for the head and the live app exists;
+   - a person terminated or cancelled the last live deploy: it stays
+     stopped, unless it was for an older commit;
+   - the last live deploy failed for the head less than 6 hours ago.
+
+   So a head that moves and keeps its schema moves the live app in place
+   of a build, and a ready layer with no live app, such as one built
+   before the live app existed, gets one at the next poll. A live app
+   whose last deploy is older than the namespace's 3 days of retention is
+   deployed again at the head, which changes nothing when it already runs
+   that image.
 
    A layer retired since its build, and the head again, is built again. A
    build the poll or `build-layer` starts carries the commit in its memo,
@@ -182,8 +246,8 @@ go run ./cmd/previews retire-layer onyx-6fb7 --wait
 `RetireLayer` refuses a layer that previews still use, naming them, and
 destroys nothing then. Otherwise it closes the layer to joins, reads it again
 (a preview that joined in between stops the retire and reopens the layer),
-destroys the three layer apps and then the record. machines-api refuses the
-record's destroy while it has members, too.
+destroys the live app, then the three layer apps and then the record.
+machines-api refuses the record's destroy while it has members, too.
 
 `WatchLayer`, started by the build, reads the layer every 2 minutes and
 retires it once it is not the newest ready layer and has had no preview for
@@ -215,6 +279,11 @@ setup and first index are never suspended.
   last sync with upstream, which a sync moves.
 - **The schema poll retires nothing.** Each ready layer's watch retires it;
   the poll only starts a watch that is missing.
+- **The poll also deploys a live app that is missing or behind.** Beside
+  a head whose schema stayed, the poll deploys the head's ready layer's
+  live app when it has none or its last live deploy was for another
+  commit, so the live app of a layer built before it existed appears at
+  the next poll, with no one starting a workflow.
 
 ## Configuration
 

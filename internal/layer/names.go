@@ -6,7 +6,9 @@
 // kind onyx-root on marina (CloudNativePG and Valkey), and three apps of
 // kind onyx-data that join it, <layer>-rustfs, <layer>-opensearch and
 // <layer>-background. Previews (kind onyx-app) join a layer with fly
-// itself. Every call is made as the creator client previews-worker.
+// itself. The workflows also keep one live Onyx app on each layer,
+// <layer>-live (kind onyx-live), at the head of the fork's default branch.
+// Every call is made as the creator client previews-worker.
 package layer
 
 import (
@@ -24,6 +26,10 @@ const TaskQueue = "previews"
 const (
 	KindLayer    = "onyx-root"
 	KindLayerApp = "onyx-data"
+	// KindLive is the live app's kind: an onyx-app the client creates,
+	// since machines-api lets a kind be created by people or by the
+	// clients its AppKind names, never both, and people make onyx-app.
+	KindLive = "onyx-live"
 )
 
 // LayerApp is one of a layer's own apps: its name's suffix, and how fly
@@ -49,6 +55,14 @@ var LayerApps = []LayerApp{
 
 // Background is the suffix of the app that runs the layer's setup.
 const Background = "background"
+
+// Live is the suffix of the layer's live app, <layer>-live: Onyx at the
+// head of the fork's default branch, deployed as a preview is, from the
+// fork's fly.preview.toml with the backend image of its commit.
+const Live = "live"
+
+// LiveApp is how fly deploys the live app from the fork.
+var LiveApp = LayerApp{Suffix: Live, Image: "onyx-backend", Dir: "backend", Config: "../deployment/fly/fly.preview.toml"}
 
 // The background's log lines the build waits for, written by the fork's
 // backend/onyx/holos_layer_setup.py and holos_layer_watch.py. Each is
@@ -115,6 +129,31 @@ func BuildWorkflowID(layer string) string { return "build-" + layer }
 
 // RetireWorkflowID is the ID a layer's retire runs under.
 func RetireWorkflowID(layer string) string { return "retire-" + layer }
+
+// DeployLiveWorkflowID is the ID a layer's live deploy runs under, so a
+// second start for the same layer attaches to the first, and the poll
+// finds the commit the last one deployed in its memo.
+func DeployLiveWorkflowID(layer string) string { return "deploy-live-" + layer }
+
+// DeployLiveInput starts DeployLive.
+type DeployLiveInput struct {
+	// Layer is the ready layer the live app joins.
+	Layer string `json:"layer"`
+	// Commit is the fork's full commit SHA whose backend image and deploy
+	// files the live app runs.
+	Commit string `json:"commit"`
+}
+
+// Validate refuses an input the workflow cannot deploy.
+func (in DeployLiveInput) Validate() error {
+	if !nameRE.MatchString(in.Layer) {
+		return fmt.Errorf("layer name %q must be 4 to 30 lowercase letters, digits and dashes", in.Layer)
+	}
+	if !commitRE.MatchString(in.Commit) {
+		return fmt.Errorf("commit %q is not a full commit SHA of 40 hex digits", in.Commit)
+	}
+	return nil
+}
 
 // WatchWorkflowID is the ID of the layer's watch, which retires it once
 // it is not the newest and its last preview is gone.

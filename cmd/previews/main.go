@@ -2,10 +2,14 @@
 //
 //	previews build-layer --schema <revision> --commit <sha> [--name <layer>] [--wait]
 //	previews retire-layer <layer> [--wait]
+//	previews deploy-live --layer <layer> --commit <sha> [--wait]
 //	previews poll-schema [--wait]
 //
-// poll-schema runs the Schedule poll-schema's poll once, now: it builds a
-// layer for the alembic head of the fork's default branch if there is none.
+// deploy-live deploys the layer's live app, <layer>-live, at a commit; the
+// build and the poll do it themselves. poll-schema runs the Schedule
+// poll-schema's poll once, now: it builds a layer for the alembic head of
+// the fork's default branch if there is none, and deploys the head's ready
+// layer's live app at the head if it runs another commit.
 //
 // It dials Temporal as the person running it, with a token from a command,
 // such as the docs' tok function (holos-run/distro docs/temporal.md):
@@ -42,6 +46,7 @@ import (
 const usage = `usage:
   previews build-layer --schema <revision> --commit <sha> [--name <layer>] [--wait]
   previews retire-layer <layer> [--wait]
+  previews deploy-live --layer <layer> --commit <sha> [--wait]
   previews poll-schema [--wait]
 `
 
@@ -126,6 +131,21 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return errors.New(usage)
 		}
 		return start(ctx, out, layer.RetireWorkflowID(name), layer.RetireLayerName, layer.RetireInput{Layer: name}, nil, *wait, &layer.RetireResult{})
+	case "deploy-live":
+		fs := flag.NewFlagSet("deploy-live", flag.ContinueOnError)
+		var in layer.DeployLiveInput
+		fs.StringVar(&in.Layer, "layer", "", "the ready layer the live app joins, such as onyx-6fb7")
+		fs.StringVar(&in.Commit, "commit", "", "the fork's full commit SHA to deploy")
+		wait := fs.Bool("wait", false, "wait for the deploy and print its result")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if err := in.Validate(); err != nil {
+			return err
+		}
+		// The memo the poll reads the live app's commit from.
+		memo := map[string]any{layer.MemoCommit: in.Commit}
+		return start(ctx, out, layer.DeployLiveWorkflowID(in.Layer), layer.DeployLiveName, in, memo, *wait, &layer.DeployLiveResult{})
 	case "poll-schema":
 		fs := flag.NewFlagSet("poll-schema", flag.ContinueOnError)
 		wait := fs.Bool("wait", false, "wait for the poll and print its result")
