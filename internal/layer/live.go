@@ -45,7 +45,7 @@ type DeployLiveResult struct {
 //  2. Refuse a layer that is not ready: no preview joins one either.
 //  3. Create the live app, of kind onyx-live, joined to the layer, and
 //     wait for its record.
-//  4. Find the fork's onyx-backend image of the commit, waiting while it
+//  4. Find the fork's onyx-app image of the commit, waiting while it
 //     builds.
 //  5. Copy it into the app's own repository and fly deploy it with the
 //     fork's fly.preview.toml at the commit.

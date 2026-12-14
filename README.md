@@ -153,8 +153,9 @@ toward no member's cap, so a run of the demo still makes its 3 previews.
    (`LayerNotReady`).
 3. Create `<layer>-live` of kind `onyx-live`, joined to the layer, and wait
    for its record.
-4. Find the fork's `onyx-backend` image of the commit, waiting while it
-   builds.
+4. Find the fork's `onyx-app` image of the commit, waiting while it
+   builds. The fork builds it from holos-run/onyx-foss#18 on; an older
+   commit has none, so deploy the live app at a later one.
 5. Copy it into the app's own repository through the registry front, as
    step 4 of the build does for the background, and `fly deploy --image` it
    from `backend/` with the fork's `deployment/fly/fly.preview.toml` at the
