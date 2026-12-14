@@ -95,11 +95,12 @@ const Background = "background"
 
 // Live is the suffix of the layer's live app, <layer>-live: Onyx at the
 // head of the fork's default branch, deployed as a preview is, from the
-// fork's fly.preview.toml with the backend image of its commit.
+// fork's fly.preview.toml with the app image of its commit, onyx-app: the
+// backend without a browser, which a preview builds too.
 const Live = "live"
 
 // LiveApp is how fly deploys the live app from the fork.
-var LiveApp = LayerApp{Suffix: Live, Image: "onyx-backend", Dir: "backend", Config: "../deployment/fly/fly.preview.toml"}
+var LiveApp = LayerApp{Suffix: Live, Image: "onyx-app", Dir: "backend", Config: "../deployment/fly/fly.preview.toml"}
 
 // The background's log lines the build waits for, written by the fork's
 // backend/onyx/holos_layer_setup.py and holos_layer_watch.py. Each is

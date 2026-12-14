@@ -467,8 +467,8 @@ func (s *layerSuite) TestDeployLiveMovesTheLiveAppToANewCommit() {
 	s.NoError(s.env.GetWorkflowResult(&res))
 	s.Equal(DeployLiveResult{App: "onyx-6fb7-live", Commit: commit, Branch: "holos-2026-12-04",
 		Image: res.Image}, res)
-	s.Contains(res.Image, "ghcr.io/holos-run/onyx-backend:sha-"+commit+"@sha256:")
-	// Only the backend image, not the layer's.
+	s.Contains(res.Image, "ghcr.io/holos-run/onyx-app:sha-"+commit+"@sha256:")
+	// Only the app image, not the layer's.
 	s.Equal(1, s.img.resolves)
 
 	next := "1111111111111111111111111111111111111111"
