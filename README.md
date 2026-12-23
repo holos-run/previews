@@ -1,3 +1,8 @@
+> [!NOTE]
+> This repository is archived since 2026-12-23. It built the data layers of the preview environments on the machines API.
+> The Holos API replaces the machines API on the Holos platform. What was
+> released stays available, and nothing here is maintained.
+
 # previews
 
 Temporal workflows that build and retire the **persistence layers** of Onyx
